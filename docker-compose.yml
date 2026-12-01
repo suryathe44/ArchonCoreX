@@ -1,0 +1,23 @@
+services:
+  archoncorex:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      ARCHON_MASTER_KEY: "${ARCHON_MASTER_KEY:?Set a strong >=16 char ARCHON_MASTER_KEY}"
+      ARCHON_BOOTSTRAP_TOKEN: "${ARCHON_BOOTSTRAP_TOKEN:?Set ARCHON_BOOTSTRAP_TOKEN for tenant provisioning}"
+      ARCHON_REQUIRE_AUTH: "${ARCHON_REQUIRE_AUTH:-true}"
+      ARCHON_DASHBOARD_ENABLED: "${ARCHON_DASHBOARD_ENABLED:-false}"
+      ARCHON_DB_PATH: "/app/data/archon_audit.db"
+    volumes:
+      - archon_data:/app/data
+      - ./sandbox_workspace:/app/sandbox_workspace:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  archon_data:

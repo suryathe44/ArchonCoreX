@@ -1,0 +1,341 @@
+"""Tamper-evident SHA-256 hash-chained SQLite audit logger for ArchonCoreX V2.
+
+Security limitation note:
+Hash chaining detects out-of-band modification or deletion of chained rows,
+but does not independently prevent a privileged database administrator with
+full write access from rewriting the entire chain from genesis.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from core.storage import ArchonStore, utc_now_iso
+
+
+_GENESIS_HASH = "0" * 64
+
+
+def compute_audit_hash(
+    *,
+    prev_hash: str,
+    tenant_id: str,
+    timestamp: str,
+    event_type: str,
+    session_id: str,
+    agent_id: str,
+    tool_name: str,
+    args_json: str,
+    taint_status: str,
+    decision: str,
+    reason: str,
+    execution_status: str,
+    mode: str,
+    policy_version: str,
+    dlp_classification: str,
+) -> str:
+    """Compute deterministic SHA-256 chain link for an audit record."""
+    canonical = json.dumps(
+        {
+            "prev_hash": prev_hash,
+            "tenant_id": tenant_id,
+            "timestamp": timestamp,
+            "event_type": event_type,
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "tool_name": tool_name,
+            "sanitized_args": args_json,
+            "taint_status": taint_status,
+            "decision": decision,
+            "reason": reason,
+            "execution_status": execution_status,
+            "mode": mode,
+            "policy_version": policy_version,
+            "dlp_classification": dlp_classification,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@dataclass
+class AuditEntry:
+    """Single immutable hash-chained audit record."""
+
+    id: int
+    tenant_id: str
+    timestamp: str
+    event_type: str
+    session_id: str
+    agent_id: str
+    tool_name: str
+    sanitized_args: dict[str, Any]
+    taint_status: str
+    decision: str
+    reason: str
+    execution_status: str
+    mode: str = "enforce"
+    policy_version: str = "1"
+    dlp_classification: str = "PUBLIC"
+    prev_hash: str = _GENESIS_HASH
+    record_hash: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return dictionary representation suitable for JSON serialization."""
+        return asdict(self)
+
+
+class AuditLogger:
+    """Deterministic multi-tenant SHA-256 hash-chained audit logger."""
+
+    def __init__(
+        self,
+        db_path: str | Path = "archon_audit.db",
+        *,
+        store: ArchonStore | None = None,
+    ) -> None:
+        self.store = store or ArchonStore(db_path=db_path)
+        self.db_path = self.store.db_path
+
+    def log_attempt(
+        self,
+        *,
+        tenant_id: str = "default",
+        event_type: str = "TOOL_CALL",
+        session_id: str,
+        agent_id: str = "unknown",
+        tool_name: str,
+        sanitized_args: dict[str, Any],
+        taint_status: str,
+        decision: str,
+        reason: str,
+        execution_status: str,
+        mode: str = "enforce",
+        policy_version: str = "1",
+        dlp_classification: str = "PUBLIC",
+    ) -> AuditEntry:
+        """Persist a hash-chained security event and return the created AuditEntry."""
+        timestamp = utc_now_iso()
+        args_json = json.dumps(sanitized_args, sort_keys=True, default=str)
+
+        with self.store._lock, self.store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prev_row = conn.execute(
+                "SELECT record_hash FROM audit_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
+                (tenant_id,),
+            ).fetchone()
+            prev_hash = str(prev_row["record_hash"]) if (prev_row and prev_row["record_hash"]) else _GENESIS_HASH
+            record_hash = compute_audit_hash(
+                prev_hash=prev_hash,
+                tenant_id=tenant_id,
+                timestamp=timestamp,
+                event_type=event_type,
+                session_id=session_id,
+                agent_id=agent_id,
+                tool_name=tool_name,
+                args_json=args_json,
+                taint_status=taint_status,
+                decision=decision,
+                reason=reason,
+                execution_status=execution_status,
+                mode=mode,
+                policy_version=policy_version,
+                dlp_classification=dlp_classification,
+            )
+
+            cursor = conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    tenant_id, timestamp, event_type, session_id, agent_id,
+                    tool_name, sanitized_args, taint_status, decision, reason,
+                    execution_status, mode, policy_version, dlp_classification,
+                    prev_hash, record_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tenant_id,
+                    timestamp,
+                    event_type,
+                    session_id,
+                    agent_id,
+                    tool_name,
+                    args_json,
+                    taint_status,
+                    decision,
+                    reason,
+                    execution_status,
+                    mode,
+                    policy_version,
+                    dlp_classification,
+                    prev_hash,
+                    record_hash,
+                ),
+            )
+            conn.commit()
+            row_id = int(cursor.lastrowid or 0)
+
+        return AuditEntry(
+            id=row_id,
+            tenant_id=tenant_id,
+            timestamp=timestamp,
+            event_type=event_type,
+            session_id=session_id,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            sanitized_args=sanitized_args,
+            taint_status=taint_status,
+            decision=decision,
+            reason=reason,
+            execution_status=execution_status,
+            mode=mode,
+            policy_version=policy_version,
+            dlp_classification=dlp_classification,
+            prev_hash=prev_hash,
+            record_hash=record_hash,
+        )
+
+    def verify_chain(self, tenant_id: str = "default") -> dict[str, Any]:
+        """Verify SHA-256 hash chain continuity across all records for ``tenant_id``."""
+        with self.store._lock, self.store.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY id ASC",
+                (tenant_id,),
+            ).fetchall()
+
+        expected_prev = _GENESIS_HASH
+        for idx, row in enumerate(rows):
+            if row["prev_hash"] != expected_prev:
+                return {
+                    "valid": False,
+                    "checked_records": idx + 1,
+                    "broken_at_id": row["id"],
+                    "reason": "prev_hash mismatch (possible deletion or reordering)",
+                }
+            recomputed = compute_audit_hash(
+                prev_hash=row["prev_hash"],
+                tenant_id=row["tenant_id"],
+                timestamp=row["timestamp"],
+                event_type=row["event_type"],
+                session_id=row["session_id"],
+                agent_id=row["agent_id"],
+                tool_name=row["tool_name"],
+                args_json=row["sanitized_args"],
+                taint_status=row["taint_status"],
+                decision=row["decision"],
+                reason=row["reason"],
+                execution_status=row["execution_status"],
+                mode=row["mode"],
+                policy_version=row["policy_version"],
+                dlp_classification=row["dlp_classification"],
+            )
+            if row["record_hash"] != recomputed:
+                return {
+                    "valid": False,
+                    "checked_records": idx + 1,
+                    "broken_at_id": row["id"],
+                    "reason": "record_hash mismatch (record payload modified)",
+                }
+            expected_prev = row["record_hash"]
+
+        return {
+            "valid": True,
+            "checked_records": len(rows),
+            "head_hash": expected_prev if rows else _GENESIS_HASH,
+        }
+
+    def get_recent_logs(
+        self,
+        *,
+        tenant_id: str = "default",
+        limit: int = 50,
+        session_id: str | None = None,
+        decision: str | None = None,
+        event_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent audit logs for ``tenant_id`` ordered newest-first."""
+        safe_limit = max(1, min(limit, 500))
+        clauses: list[str] = ["tenant_id = ?"]
+        params: list[Any] = [tenant_id]
+
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if decision:
+            clauses.append("decision = ?")
+            params.append(decision)
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        query = (
+            "SELECT id, tenant_id, timestamp, event_type, session_id, agent_id, tool_name, "
+            "sanitized_args, taint_status, decision, reason, execution_status, mode, "
+            "policy_version, dlp_classification, prev_hash, record_hash "
+            f"FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?"
+        )
+        params.append(safe_limit)
+
+        with self.store._lock, self.store.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        return [
+            {
+                "id": row["id"],
+                "tenant_id": row["tenant_id"],
+                "timestamp": row["timestamp"],
+                "event_type": row["event_type"],
+                "session_id": row["session_id"],
+                "agent_id": row["agent_id"],
+                "tool_name": row["tool_name"],
+                "sanitized_args": json.loads(row["sanitized_args"]),
+                "taint_status": row["taint_status"],
+                "decision": row["decision"],
+                "reason": row["reason"],
+                "execution_status": row["execution_status"],
+                "mode": row["mode"],
+                "policy_version": row["policy_version"],
+                "dlp_classification": row["dlp_classification"],
+                "prev_hash": row["prev_hash"],
+                "record_hash": row["record_hash"],
+            }
+            for row in rows
+        ]
+
+    def get_stats(self, *, tenant_id: str = "default") -> dict[str, int]:
+        """Return aggregate counts across recorded tool calls for ``tenant_id``."""
+        with self.store._lock, self.store.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN decision = 'ALLOW' THEN 1 ELSE 0 END), 0) AS allowed,
+                    COALESCE(SUM(CASE WHEN decision = 'DENY' THEN 1 ELSE 0 END), 0) AS denied,
+                    COALESCE(SUM(CASE WHEN decision = 'REQUIRE_APPROVAL' THEN 1 ELSE 0 END), 0) AS require_approval,
+                    COALESCE(SUM(CASE WHEN execution_status LIKE 'SHADOW_%' THEN 1 ELSE 0 END), 0) AS shadow_alerts
+                FROM audit_logs
+                WHERE tenant_id = ? AND event_type = 'TOOL_CALL'
+                """,
+                (tenant_id,),
+            ).fetchone()
+
+        if row is None:
+            return {
+                "total": 0,
+                "allowed": 0,
+                "denied": 0,
+                "require_approval": 0,
+                "shadow_alerts": 0,
+            }
+        return {
+            "total": int(row["total"]),
+            "allowed": int(row["allowed"]),
+            "denied": int(row["denied"]),
+            "require_approval": int(row["require_approval"]),
+            "shadow_alerts": int(row["shadow_alerts"]),
+        }

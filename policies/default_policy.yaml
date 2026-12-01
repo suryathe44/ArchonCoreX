@@ -1,0 +1,121 @@
+version: "2.0"
+policy_version: 1
+mode: "enforce"
+default_action: "DENY"
+max_payload_bytes: 65536
+request_timeout_seconds: 10.0
+approval_ttl_seconds: 300
+
+rate_limits:
+  requests_per_minute: 30
+  window_seconds: 60
+  max_tool_calls_per_session: 100
+
+taint_policy:
+  taint_sources:
+    - "http_get"
+  blocked_when_tainted:
+    - "http_post"
+    - "send_email"
+    - "run_shell"
+  allow_manual_override: true
+
+dlp:
+  enabled: true
+  action: "DENY"
+  scan_tools:
+    - "http_post"
+    - "send_email"
+    - "run_shell"
+  custom_patterns: []
+
+agent_policies: {}
+session_policies: {}
+
+tools:
+  read_file:
+    enabled: true
+    action: "ALLOW"
+    base_dir: "./sandbox_workspace"
+    allow_symlinks: false
+    max_file_size_bytes: 1048576
+    allowed_paths: []
+
+  http_get:
+    enabled: true
+    action: "ALLOW"
+    allowed_schemes:
+      - "https"
+      - "http"
+    allowed_domains:
+      - "example.com"
+      - "httpbin.org"
+      - "api.github.com"
+      - "docs.python.org"
+    approval_required_domains: []
+    trusted_domains: []
+    allowed_path_prefixes: []
+    blocked_path_prefixes: []
+    block_private_ips: true
+    require_dns_resolution: false
+    taint_on_call: true
+    live_execution: false
+    allow_redirects: false
+    max_redirects: 0
+    max_response_bytes: 1048576
+
+  http_post:
+    enabled: true
+    action: "ALLOW"
+    allowed_schemes:
+      - "https"
+      - "http"
+    allowed_domains:
+      - "httpbin.org"
+      - "api.github.com"
+    approval_required_domains:
+      - "partner-webhook.example"
+    trusted_domains: []
+    allowed_path_prefixes: []
+    blocked_path_prefixes: []
+    block_private_ips: true
+    require_dns_resolution: false
+    taint_on_call: false
+    live_execution: false
+    allow_redirects: false
+    max_redirects: 0
+    max_response_bytes: 1048576
+
+  send_email:
+    enabled: true
+    action: "ALLOW"
+    allowed_recipient_domains:
+      - "corp.example"
+      - "internal.example"
+    approval_required_domains:
+      - "partner.example"
+    max_recipients: 5
+
+  run_shell:
+    enabled: false
+    action: "DENY"
+    allowed_commands:
+      - "ls"
+      - "pwd"
+      - "echo"
+      - "cat"
+      - "head"
+      - "tail"
+      - "wc"
+    forbidden_tokens:
+      - ";"
+      - "&&"
+      - "||"
+      - "|"
+      - "$("
+      - "`"
+      - ">"
+      - "<"
+      - "\n"
+      - "\r"
+      - "&"
