@@ -39,6 +39,7 @@ archoncorex/
 ## Documentation Index
 
 - [Threat Model](docs/threat-model.md)
+- [External Security Reviews](docs/EXTERNAL_SECURITY_REVIEWS.md)
 - [API Reference](docs/api-reference.md)
 - [Python SDK, FastAPI & Local LLM Guide](docs/sdk-guide.md)
 - [Storage, Migrations & Backup](docs/database-migrations-backup.md)
