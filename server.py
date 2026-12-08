@@ -9,12 +9,13 @@ import os
 from pathlib import Path
 import shlex
 from threading import RLock
+import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 import httpx
 from pydantic import BaseModel, Field
 
@@ -22,12 +23,16 @@ from core.approvals import ApprovalManager
 from core.audit_logger import AuditLogger
 from core.auth import AuthContext, AuthManager
 from core.dashboard import DASHBOARD_HTML
+from core.decision_trace import DecisionCheckStep
 from core.dlp import DlpScanner
 from core.local_llm import (
     LOCAL_TOOL_DEFINITIONS,
     LocalLlmAdapter,
     LocalLlmConfig,
+    explain_security_decision,
 )
+from core.mcp import MCP_TOOL_REGISTRY, validate_mcp_tool_output
+from core.monitoring import AgentMonitor, MetricsCollector
 from core.policy_engine import (
     Decision,
     HttpPolicy,
@@ -97,6 +102,15 @@ class PolicyUpdateRequest(BaseModel):
     """Tenant YAML policy update payload."""
 
     policy_yaml: str = Field(..., min_length=1)
+
+
+class PolicySimulateRequest(BaseModel):
+    """Dry-run policy simulation request (never executes tools)."""
+
+    session_id: str = Field(..., min_length=1, max_length=128)
+    tool_name: str = Field(..., min_length=1, max_length=64)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    policy_yaml: str | None = Field(default=None, description="Optional hypothetical YAML (admin only)")
 
 
 class VaultSecretRequest(BaseModel):
@@ -481,6 +495,8 @@ def create_app(
     )
     audit_logger = AuditLogger(db_path=db_path, store=store)
     approvals = ApprovalManager(store=store)
+    agent_monitor = AgentMonitor(store=store)
+    metrics_collector = MetricsCollector()
     local_llm_adapter = LocalLlmAdapter(
         audit_logger=audit_logger,
         vault=vault,
@@ -550,28 +566,51 @@ def create_app(
         except Exception:
             pass
 
-    def _run_tool_pipeline(auth: AuthContext, req: ToolExecuteRequest) -> JSONResponse:
+    def _run_tool_pipeline(
+        auth: AuthContext,
+        req: ToolExecuteRequest,
+        *,
+        correlation_id: str = "",
+    ) -> JSONResponse:
+        req_t0 = time.perf_counter()
+
+        def _done(resp: JSONResponse, policy_ms: float | None = None, dec: str | None = None) -> JSONResponse:
+            metrics_collector.record(
+                status_code=resp.status_code,
+                request_ms=(time.perf_counter() - req_t0) * 1000.0,
+                policy_eval_ms=policy_ms,
+                decision=dec,
+            )
+            return resp
+
         if store.count_tenant_calls(auth.tenant_id) >= auth.monthly_quota:
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "error": "QuotaExceeded",
-                    "tenant_id": auth.tenant_id,
-                    "plan": auth.plan,
-                    "monthly_quota": auth.monthly_quota,
-                    "reason": "Monthly tool-call quota exceeded for tenant plan.",
-                },
+            return _done(
+                JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": "QuotaExceeded",
+                        "correlation_id": correlation_id,
+                        "tenant_id": auth.tenant_id,
+                        "plan": auth.plan,
+                        "monthly_quota": auth.monthly_quota,
+                        "reason": "Monthly tool-call quota exceeded for tenant plan.",
+                    },
+                )
             )
 
         engine = get_tenant_engine(auth.tenant_id)
-        evaluation = engine.evaluate(
+        pol_t0 = time.perf_counter()
+        evaluation, trace = engine.evaluate_with_trace(
             req.session_id,
             req.tool_name,
             req.arguments,
             taint_tracker=taint_tracker,
             tenant_id=auth.tenant_id,
             agent_id=auth.key_id,
+            role=auth.role,
+            correlation_id=correlation_id,
         )
+        policy_eval_ms = (time.perf_counter() - pol_t0) * 1000.0
         dlp_scanner = DlpScanner(engine.policy.dlp.custom_patterns)
         sanitized_args = vault.sanitize_arguments(
             req.arguments,
@@ -580,7 +619,6 @@ def create_app(
         )
         mode_str = evaluation.mode.value
 
-        # Persist immutable policy decision record
         store.record_policy_decision(
             decision_id=f"dec_{uuid.uuid4().hex[:16]}",
             tenant_id=auth.tenant_id,
@@ -595,7 +633,6 @@ def create_app(
             reason=evaluation.reason,
         )
 
-        # Record taint-blocked attempt in session history
         if evaluation.rule_id.startswith("taint.blocked."):
             taint_tracker.record_blocked_action(
                 req.session_id,
@@ -605,7 +642,6 @@ def create_app(
                 agent_id=auth.key_id,
             )
 
-        # Handle approved single-use token ONLY when REQUIRE_APPROVAL (never overrides taint/DLP DENY)
         if evaluation.decision == Decision.REQUIRE_APPROVAL and req.approval_id:
             ok, msg = approvals.verify_and_consume(
                 tenant_id=auth.tenant_id,
@@ -614,8 +650,20 @@ def create_app(
                 agent_id=auth.key_id,
                 tool_name=req.tool_name,
                 arguments=req.arguments,
+                policy_version=evaluation.policy_version,
+            )
+            trace.checks.append(
+                DecisionCheckStep(
+                    stage="approval_check",
+                    passed=ok,
+                    outcome="PASS" if ok else "DENY",
+                    rule_id="approval.consumed" if ok else "approval.invalid",
+                    detail=msg or f"Consumed single-use approval '{req.approval_id}' (policy v{evaluation.policy_version}).",
+                )
             )
             if not ok:
+                trace.final_decision = Decision.DENY.value
+                trace.failure_reasons.append(msg)
                 audit_logger.log_attempt(
                     tenant_id=auth.tenant_id,
                     event_type="TOOL_CALL",
@@ -630,19 +678,26 @@ def create_app(
                     mode=mode_str,
                     policy_version=evaluation.policy_version,
                     dlp_classification=evaluation.dlp_classification,
+                    correlation_id=correlation_id,
                 )
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "error": "PolicyViolation",
-                        "decision": Decision.DENY.value,
-                        "rule_id": "approval.invalid",
-                        "policy_version": evaluation.policy_version,
-                        "session_id": req.session_id,
-                        "tool_name": req.tool_name,
-                        "taint_status": evaluation.taint_status,
-                        "reason": msg,
-                    },
+                return _done(
+                    JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": "PolicyViolation",
+                            "correlation_id": correlation_id,
+                            "decision": Decision.DENY.value,
+                            "rule_id": "approval.invalid",
+                            "policy_version": evaluation.policy_version,
+                            "session_id": req.session_id,
+                            "tool_name": req.tool_name,
+                            "taint_status": evaluation.taint_status,
+                            "reason": msg,
+                            "decision_trace": trace.model_dump(),
+                        },
+                    ),
+                    policy_eval_ms,
+                    Decision.DENY.value,
                 )
             evaluation = evaluation.model_copy(
                 update={
@@ -653,6 +708,8 @@ def create_app(
                     "rule_id": "approval.consumed",
                 }
             )
+            trace.final_decision = Decision.ALLOW.value
+            trace.triggered_rules.append("approval.consumed")
 
         if evaluation.decision in {Decision.DENY, Decision.REQUIRE_APPROVAL}:
             # SHADOW MODE: Simulate without executing denied/sensitive actions!
@@ -676,24 +733,31 @@ def create_app(
                     mode=mode_str,
                     policy_version=evaluation.policy_version,
                     dlp_classification=evaluation.dlp_classification,
+                    correlation_id=correlation_id,
                 )
-                return JSONResponse(
-                    status_code=200,
-                    content={
-                        "status": "shadow_blocked_simulation",
-                        "executed": False,
-                        "simulated": True,
-                        "mode": "shadow",
-                        "enforced_decision": evaluation.decision.value,
-                        "would_have_decided": evaluation.decision.value,
-                        "policy_version": evaluation.policy_version,
-                        "rule_id": evaluation.rule_id,
-                        "session_id": req.session_id,
-                        "tool_name": req.tool_name,
-                        "taint_status": evaluation.taint_status,
-                        "dlp_classification": evaluation.dlp_classification,
-                        "reason": evaluation.reason,
-                    },
+                return _done(
+                    JSONResponse(
+                        status_code=200,
+                        content={
+                            "status": "shadow_blocked_simulation",
+                            "correlation_id": correlation_id,
+                            "executed": False,
+                            "simulated": True,
+                            "mode": "shadow",
+                            "enforced_decision": evaluation.decision.value,
+                            "would_have_decided": evaluation.decision.value,
+                            "policy_version": evaluation.policy_version,
+                            "rule_id": evaluation.rule_id,
+                            "session_id": req.session_id,
+                            "tool_name": req.tool_name,
+                            "taint_status": evaluation.taint_status,
+                            "dlp_classification": evaluation.dlp_classification,
+                            "reason": evaluation.reason,
+                            "decision_trace": trace.model_dump(),
+                        },
+                    ),
+                    policy_eval_ms,
+                    evaluation.decision.value,
                 )
 
             if evaluation.decision == Decision.DENY:
@@ -712,6 +776,7 @@ def create_app(
                     mode=mode_str,
                     policy_version=evaluation.policy_version,
                     dlp_classification=evaluation.dlp_classification,
+                    correlation_id=correlation_id,
                 )
                 _dispatch_webhook(
                     auth.tenant_id,
@@ -723,19 +788,25 @@ def create_app(
                         "reason": evaluation.reason,
                     },
                 )
-                return JSONResponse(
-                    status_code=403,
-                    content={
-                        "error": "PolicyViolation",
-                        "decision": evaluation.decision.value,
-                        "rule_id": evaluation.rule_id,
-                        "policy_version": evaluation.policy_version,
-                        "session_id": req.session_id,
-                        "tool_name": req.tool_name,
-                        "taint_status": evaluation.taint_status,
-                        "dlp_classification": evaluation.dlp_classification,
-                        "reason": evaluation.reason,
-                    },
+                return _done(
+                    JSONResponse(
+                        status_code=403,
+                        content={
+                            "error": "PolicyViolation",
+                            "correlation_id": correlation_id,
+                            "decision": evaluation.decision.value,
+                            "rule_id": evaluation.rule_id,
+                            "policy_version": evaluation.policy_version,
+                            "session_id": req.session_id,
+                            "tool_name": req.tool_name,
+                            "taint_status": evaluation.taint_status,
+                            "dlp_classification": evaluation.dlp_classification,
+                            "reason": evaluation.reason,
+                            "decision_trace": trace.model_dump(),
+                        },
+                    ),
+                    policy_eval_ms,
+                    evaluation.decision.value,
                 )
 
             # REQUIRE_APPROVAL in ENFORCE mode -> enqueue human approval request
@@ -748,6 +819,7 @@ def create_app(
                 sanitized_args=sanitized_args,
                 reason=evaluation.reason,
                 taint_status=evaluation.taint_status,
+                policy_version=evaluation.policy_version,
                 ttl_seconds=engine.policy.approval_ttl_seconds,
             )
             audit_logger.log_attempt(
@@ -764,6 +836,7 @@ def create_app(
                 mode=mode_str,
                 policy_version=evaluation.policy_version,
                 dlp_classification=evaluation.dlp_classification,
+                correlation_id=correlation_id,
             )
             _dispatch_webhook(
                 auth.tenant_id,
@@ -775,20 +848,26 @@ def create_app(
                     "reason": evaluation.reason,
                 },
             )
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "error": "PolicyViolation",
-                    "decision": evaluation.decision.value,
-                    "rule_id": evaluation.rule_id,
-                    "approval_id": apr["approval_id"],
-                    "expires_at": apr["expires_at"],
-                    "policy_version": evaluation.policy_version,
-                    "session_id": req.session_id,
-                    "tool_name": req.tool_name,
-                    "taint_status": evaluation.taint_status,
-                    "reason": evaluation.reason,
-                },
+            return _done(
+                JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "PolicyViolation",
+                        "correlation_id": correlation_id,
+                        "decision": evaluation.decision.value,
+                        "rule_id": evaluation.rule_id,
+                        "approval_id": apr["approval_id"],
+                        "expires_at": apr["expires_at"],
+                        "policy_version": evaluation.policy_version,
+                        "session_id": req.session_id,
+                        "tool_name": req.tool_name,
+                        "taint_status": evaluation.taint_status,
+                        "reason": evaluation.reason,
+                        "decision_trace": trace.model_dump(),
+                    },
+                ),
+                policy_eval_ms,
+                evaluation.decision.value,
             )
 
         outbound_blocked, _ = taint_tracker.is_outbound_blocked(
@@ -842,26 +921,46 @@ def create_app(
                 },
             )
 
-        if (
-            req.tool_name == "http_get"
-            and (
-                engine.policy.tools.http_get.taint_on_call
-                or "http_get" in engine.policy.taint_policy.taint_sources
-            )
-        ):
-            url = str(req.arguments.get("url", ""))
-            hostname = (urlparse(url).hostname or "").rstrip(".").lower()
-            is_trusted = any(
-                _domain_matches(hostname, pat)
-                for pat in engine.policy.tools.http_get.trusted_domains
-            )
-            if not is_trusted:
+        taint_sources = set(engine.policy.taint_policy.taint_sources)
+        should_taint = (
+            req.tool_name in taint_sources
+            or (req.tool_name == "http_get" and engine.policy.tools.http_get.taint_on_call)
+            or (req.tool_name == "http_post" and engine.policy.tools.http_post.taint_on_call)
+        )
+        if should_taint:
+            if req.tool_name in {"http_get", "http_post"}:
+                url = str(req.arguments.get("url", ""))
+                hostname = (urlparse(url).hostname or "").rstrip(".").lower()
+                http_cfg = (
+                    engine.policy.tools.http_get
+                    if req.tool_name == "http_get"
+                    else engine.policy.tools.http_post
+                )
+                is_trusted = any(
+                    _domain_matches(hostname, pat) for pat in http_cfg.trusted_domains
+                )
+                if not is_trusted:
+                    taint_tracker.mark_tainted(
+                        req.session_id,
+                        req.tool_name,
+                        detail=url,
+                        tenant_id=auth.tenant_id,
+                        reason=f"External content ingested via {req.tool_name}",
+                        agent_id=auth.key_id,
+                    )
+            else:
+                detail = str(
+                    req.arguments.get("path")
+                    or req.arguments.get("command")
+                    or req.arguments.get("to")
+                    or req.tool_name
+                )
                 taint_tracker.mark_tainted(
                     req.session_id,
-                    "http_get",
-                    detail=url,
+                    req.tool_name,
+                    detail=detail,
                     tenant_id=auth.tenant_id,
-                    reason="External web content ingested via http_get",
+                    reason=f"Untrusted content ingested via configured taint source '{req.tool_name}'",
                     agent_id=auth.key_id,
                 )
 
@@ -907,23 +1006,32 @@ def create_app(
             mode=mode_str,
             policy_version=evaluation.policy_version,
             dlp_classification=evaluation.dlp_classification,
+            correlation_id=correlation_id,
         )
 
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "executed",
-                "mode": mode_str,
-                "decision": evaluation.decision.value,
-                "policy_version": evaluation.policy_version,
-                "rule_id": evaluation.rule_id,
-                "tenant_id": auth.tenant_id,
-                "session_id": req.session_id,
-                "tool_name": req.tool_name,
-                "taint_status": post_taint_status,
-                "reason": evaluation.reason,
-                "result": result,
-            },
+        trace.executed = True
+        trace.taint_status = post_taint_status
+        return _done(
+            JSONResponse(
+                status_code=200,
+                content={
+                    "status": "executed",
+                    "correlation_id": correlation_id,
+                    "mode": mode_str,
+                    "decision": evaluation.decision.value,
+                    "policy_version": evaluation.policy_version,
+                    "rule_id": evaluation.rule_id,
+                    "tenant_id": auth.tenant_id,
+                    "session_id": req.session_id,
+                    "tool_name": req.tool_name,
+                    "taint_status": post_taint_status,
+                    "reason": evaluation.reason,
+                    "result": result,
+                    "decision_trace": trace.model_dump(),
+                },
+            ),
+            policy_eval_ms,
+            evaluation.decision.value,
         )
 
     @asynccontextmanager
@@ -946,12 +1054,22 @@ def create_app(
     app.state.vault = vault
     app.state.audit_logger = audit_logger
     app.state.approvals = approvals
+    app.state.agent_monitor = agent_monitor
+    app.state.metrics = metrics_collector
+
+    @app.middleware("http")
+    async def correlation_id_middleware(request: Request, call_next: Any) -> Any:
+        corr_id = request.headers.get("x-correlation-id") or f"corr_{uuid.uuid4().hex[:12]}"
+        request.state.correlation_id = corr_id
+        response = await call_next(request)
+        response.headers["X-Correlation-ID"] = corr_id
+        return response
 
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse(
             status_code=200,
-            content={"status": "ok", "version": "2.0.0", "require_auth": auth_required},
+            content={"status": "ok", "version": "2.1.0", "require_auth": auth_required},
         )
 
     @app.get("/", response_class=HTMLResponse)
@@ -963,11 +1081,13 @@ def create_app(
     @app.post("/v1/tool/execute")
     async def execute_tool(request: Request, body: ToolExecuteRequest) -> JSONResponse:
         auth = _authenticate_and_audit(request)
-        return _run_tool_pipeline(auth, body)
+        corr_id = getattr(request.state, "correlation_id", "")
+        return _run_tool_pipeline(auth, body, correlation_id=corr_id)
 
     @app.post("/v1/mcp/tools/call")
     async def mcp_tools_call(request: Request, rpc: McpToolCallRequest) -> JSONResponse:
         auth = _authenticate_and_audit(request)
+        corr_id = getattr(request.state, "correlation_id", "")
 
         def _mcp_err(status_code: int, code: int, message: str, data: Any = None) -> JSONResponse:
             audit_logger.log_attempt(
@@ -981,6 +1101,7 @@ def create_app(
                 decision=Decision.DENY.value,
                 reason=message,
                 execution_status="MCP_INVALID",
+                correlation_id=corr_id,
             )
             err_obj: dict[str, Any] = {"code": code, "message": message}
             if data is not None:
@@ -1002,34 +1123,62 @@ def create_app(
         if not isinstance(arguments, dict):
             return _mcp_err(400, -32602, "Invalid params: 'arguments' must be a JSON object.")
 
-        raw_session = rpc.params.get("session_id") or request.headers.get("x-session-id") or "mcp-default"
+        clean_tool = tool_name.strip()
+        mcp_spec = MCP_TOOL_REGISTRY.get(clean_tool)
+        if mcp_spec is None:
+            return _mcp_err(
+                403,
+                -32003,
+                f"Unauthorized MCP tool '{clean_tool}' (not in MCP allowlist).",
+                {"rule_id": "mcp.tool_not_allowlisted", "tool_name": clean_tool},
+            )
+
+        if "session_id" in rpc.params:
+            raw_session = rpc.params.get("session_id")
+        elif "x-session-id" in request.headers:
+            raw_session = request.headers.get("x-session-id")
+        else:
+            raw_session = f"mcp-ephem-{uuid.uuid4().hex[:12]}"
+
         if not isinstance(raw_session, str) or not raw_session.strip() or len(raw_session) > 128:
             return _mcp_err(400, -32602, "Invalid params: malformed session_id.")
 
         approval_id = rpc.params.get("approval_id")
         tool_req = ToolExecuteRequest(
             session_id=raw_session.strip(),
-            tool_name=tool_name.strip(),
+            tool_name=clean_tool,
             arguments=arguments,
             approval_id=str(approval_id) if approval_id else None,
         )
-        resp = _run_tool_pipeline(auth, tool_req)
+        resp = _run_tool_pipeline(auth, tool_req, correlation_id=corr_id)
         payload = json.loads(resp.body.decode("utf-8"))
 
         if resp.status_code == 200:
+            raw_result = payload.get("result", payload)
+            is_shadow_sim = bool(payload.get("simulated", False))
+            if not is_shadow_sim:
+                out_ok, out_err = validate_mcp_tool_output(clean_tool, raw_result)
+                if not out_ok:
+                    return _mcp_err(502, -32004, f"MCP output schema validation failed: {out_err}")
             return JSONResponse(
                 status_code=200,
                 content={
                     "jsonrpc": "2.0",
                     "id": rpc.id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(payload.get("result", payload))}],
-                        "isError": False,
+                        "content": [{"type": "text", "text": json.dumps(raw_result)}],
+                        "isError": is_shadow_sim,
                         "archon": {
+                            "correlation_id": corr_id,
+                            "session_id": tool_req.session_id,
+                            "permission_scope": mcp_spec.permission_scope,
+                            "taint_propagated": mcp_spec.taints_output and not is_shadow_sim,
+                            "simulated": is_shadow_sim,
                             "decision": payload.get("decision") or payload.get("enforced_decision"),
                             "taint_status": payload.get("taint_status"),
                             "mode": payload.get("mode"),
                             "policy_version": payload.get("policy_version"),
+                            "decision_trace": payload.get("decision_trace"),
                         },
                     },
                 },
@@ -1083,6 +1232,107 @@ def create_app(
     async def verify_audit_chain(request: Request) -> JSONResponse:
         auth = _authenticate_and_audit(request, required_role="admin")
         return JSONResponse(status_code=200, content=audit_logger.verify_chain(auth.tenant_id))
+
+    @app.get("/v1/audit/export")
+    async def export_audit_logs(
+        request: Request,
+        format: str = Query(default="json", pattern="^(json|csv)$"),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> Any:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        if format == "csv":
+            csv_body = audit_logger.export_csv(tenant_id=auth.tenant_id, limit=limit)
+            return PlainTextResponse(
+                content=csv_body,
+                media_type="text/csv",
+                headers={"Content-Disposition": 'attachment; filename="archon_audit.csv"'},
+            )
+        logs = audit_logger.get_recent_logs(tenant_id=auth.tenant_id, limit=limit)
+        return JSONResponse(status_code=200, content={"tenant_id": auth.tenant_id, "logs": logs})
+
+    @app.post("/v1/policy/simulate")
+    async def simulate_policy(request: Request, body: PolicySimulateRequest) -> JSONResponse:
+        if body.policy_yaml is not None:
+            auth = _authenticate_and_audit(request, required_role="admin")
+            try:
+                sim_engine = PolicyEngine(
+                    policy_yaml=body.policy_yaml,
+                    project_root=BASE_DIR,
+                    base_dir_override=base_dir_override,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid policy YAML: {exc}") from exc
+        else:
+            auth = _authenticate_and_audit(request)
+            sim_engine = get_tenant_engine(auth.tenant_id)
+
+        corr_id = getattr(request.state, "correlation_id", "")
+        evaluation, trace = sim_engine.evaluate_with_trace(
+            body.session_id,
+            body.tool_name,
+            body.arguments,
+            taint_tracker=taint_tracker,
+            tenant_id=auth.tenant_id,
+            agent_id=auth.key_id,
+            role=auth.role,
+            correlation_id=corr_id,
+            dry_run=True,
+        )
+        explanation = explain_security_decision(
+            tool_name=body.tool_name,
+            decision=evaluation.decision.value,
+            rule_id=evaluation.rule_id,
+            reason=evaluation.reason,
+            taint_status=evaluation.taint_status,
+            simulated=True,
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "dry_run": True,
+                "simulated": True,
+                "executed": False,
+                "correlation_id": corr_id,
+                "tenant_id": auth.tenant_id,
+                "policy_version": evaluation.policy_version,
+                "decision": evaluation.decision.value,
+                "rule_id": evaluation.rule_id,
+                "triggered_rules": trace.triggered_rules,
+                "taint_status": evaluation.taint_status,
+                "dlp_classification": evaluation.dlp_classification,
+                "reason": evaluation.reason,
+                "explanation": explanation,
+                "decision_trace": trace.model_dump(),
+            },
+        )
+
+    @app.get("/v1/monitoring/agents")
+    async def monitor_agents(
+        request: Request,
+        suspicious_threshold: int = Query(default=3, ge=1, le=100),
+        window_minutes: int = Query(default=5, ge=1, le=1440),
+    ) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        agents = agent_monitor.get_tenant_agent_activity(
+            auth.tenant_id,
+            suspicious_block_threshold=suspicious_threshold,
+            window_minutes=window_minutes,
+        )
+        return JSONResponse(status_code=200, content={"tenant_id": auth.tenant_id, "agents": agents})
+
+    @app.get("/v1/monitoring/sessions/{session_id}")
+    async def monitor_session(request: Request, session_id: str) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        summary = agent_monitor.get_session_summary(auth.tenant_id, session_id)
+        return JSONResponse(status_code=200, content={"summary": summary})
+
+    @app.get("/v1/metrics")
+    async def get_metrics(request: Request) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        return JSONResponse(
+            status_code=200,
+            content={"tenant_id": auth.tenant_id, "metrics": metrics_collector.snapshot()},
+        )
 
     @app.get("/v1/decisions")
     async def list_policy_decisions(

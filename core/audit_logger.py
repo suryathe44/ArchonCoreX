@@ -1,4 +1,4 @@
-"""Tamper-evident SHA-256 hash-chained SQLite audit logger for ArchonCoreX V2.
+"""Tamper-evident SHA-256 hash-chained SQLite audit logger for ArchonCoreX V2.1.
 
 Security limitation note:
 Hash chaining detects out-of-band modification or deletion of chained rows,
@@ -8,8 +8,10 @@ full write access from rewriting the entire chain from genesis.
 
 from __future__ import annotations
 
+import csv
 from dataclasses import asdict, dataclass
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,14 @@ from core.storage import ArchonStore, utc_now_iso
 
 
 _GENESIS_HASH = "0" * 64
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(value: Any) -> str:
+    text = str(value if value is not None else "")
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
 
 
 def compute_audit_hash(
@@ -37,6 +47,7 @@ def compute_audit_hash(
     mode: str,
     policy_version: str,
     dlp_classification: str,
+    correlation_id: str = "",
 ) -> str:
     """Compute deterministic SHA-256 chain link for an audit record."""
     canonical = json.dumps(
@@ -56,6 +67,7 @@ def compute_audit_hash(
             "mode": mode,
             "policy_version": policy_version,
             "dlp_classification": dlp_classification,
+            "correlation_id": correlation_id,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -82,6 +94,7 @@ class AuditEntry:
     mode: str = "enforce"
     policy_version: str = "1"
     dlp_classification: str = "PUBLIC"
+    correlation_id: str = ""
     prev_hash: str = _GENESIS_HASH
     record_hash: str = ""
 
@@ -118,6 +131,7 @@ class AuditLogger:
         mode: str = "enforce",
         policy_version: str = "1",
         dlp_classification: str = "PUBLIC",
+        correlation_id: str = "",
     ) -> AuditEntry:
         """Persist a hash-chained security event and return the created AuditEntry."""
         timestamp = utc_now_iso()
@@ -129,7 +143,11 @@ class AuditLogger:
                 "SELECT record_hash FROM audit_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
                 (tenant_id,),
             ).fetchone()
-            prev_hash = str(prev_row["record_hash"]) if (prev_row and prev_row["record_hash"]) else _GENESIS_HASH
+            prev_hash = (
+                str(prev_row["record_hash"])
+                if (prev_row and prev_row["record_hash"])
+                else _GENESIS_HASH
+            )
             record_hash = compute_audit_hash(
                 prev_hash=prev_hash,
                 tenant_id=tenant_id,
@@ -146,6 +164,7 @@ class AuditLogger:
                 mode=mode,
                 policy_version=policy_version,
                 dlp_classification=dlp_classification,
+                correlation_id=correlation_id,
             )
 
             cursor = conn.execute(
@@ -154,8 +173,8 @@ class AuditLogger:
                     tenant_id, timestamp, event_type, session_id, agent_id,
                     tool_name, sanitized_args, taint_status, decision, reason,
                     execution_status, mode, policy_version, dlp_classification,
-                    prev_hash, record_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prev_hash, record_hash, correlation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     tenant_id,
@@ -174,6 +193,7 @@ class AuditLogger:
                     dlp_classification,
                     prev_hash,
                     record_hash,
+                    correlation_id,
                 ),
             )
             conn.commit()
@@ -195,6 +215,7 @@ class AuditLogger:
             mode=mode,
             policy_version=policy_version,
             dlp_classification=dlp_classification,
+            correlation_id=correlation_id,
             prev_hash=prev_hash,
             record_hash=record_hash,
         )
@@ -232,6 +253,7 @@ class AuditLogger:
                 mode=row["mode"],
                 policy_version=row["policy_version"],
                 dlp_classification=row["dlp_classification"],
+                correlation_id=row["correlation_id"] if "correlation_id" in row.keys() else "",
             )
             if row["record_hash"] != recomputed:
                 return {
@@ -276,7 +298,7 @@ class AuditLogger:
         query = (
             "SELECT id, tenant_id, timestamp, event_type, session_id, agent_id, tool_name, "
             "sanitized_args, taint_status, decision, reason, execution_status, mode, "
-            "policy_version, dlp_classification, prev_hash, record_hash "
+            "policy_version, dlp_classification, correlation_id, prev_hash, record_hash "
             f"FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?"
         )
         params.append(safe_limit)
@@ -301,11 +323,61 @@ class AuditLogger:
                 "mode": row["mode"],
                 "policy_version": row["policy_version"],
                 "dlp_classification": row["dlp_classification"],
+                "correlation_id": row["correlation_id"],
                 "prev_hash": row["prev_hash"],
                 "record_hash": row["record_hash"],
             }
             for row in rows
         ]
+
+    def export_csv(self, *, tenant_id: str = "default", limit: int = 500) -> str:
+        """Export tenant-scoped sanitized audit logs as formula-safe CSV."""
+        rows = self.get_recent_logs(tenant_id=tenant_id, limit=limit)
+        buf = io.StringIO()
+        fieldnames = [
+            "id",
+            "timestamp",
+            "correlation_id",
+            "tenant_id",
+            "event_type",
+            "session_id",
+            "agent_id",
+            "tool_name",
+            "sanitized_args",
+            "taint_status",
+            "dlp_classification",
+            "decision",
+            "execution_status",
+            "mode",
+            "policy_version",
+            "reason",
+            "record_hash",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for r in rows:
+            writer.writerow(
+                {
+                    "id": r["id"],
+                    "timestamp": _safe_csv_cell(r["timestamp"]),
+                    "correlation_id": _safe_csv_cell(r.get("correlation_id", "")),
+                    "tenant_id": _safe_csv_cell(r["tenant_id"]),
+                    "event_type": _safe_csv_cell(r["event_type"]),
+                    "session_id": _safe_csv_cell(r["session_id"]),
+                    "agent_id": _safe_csv_cell(r["agent_id"]),
+                    "tool_name": _safe_csv_cell(r["tool_name"]),
+                    "sanitized_args": _safe_csv_cell(json.dumps(r["sanitized_args"], sort_keys=True)),
+                    "taint_status": _safe_csv_cell(r["taint_status"]),
+                    "dlp_classification": _safe_csv_cell(r["dlp_classification"]),
+                    "decision": _safe_csv_cell(r["decision"]),
+                    "execution_status": _safe_csv_cell(r["execution_status"]),
+                    "mode": _safe_csv_cell(r["mode"]),
+                    "policy_version": _safe_csv_cell(r["policy_version"]),
+                    "reason": _safe_csv_cell(r["reason"]),
+                    "record_hash": _safe_csv_cell(r["record_hash"]),
+                }
+            )
+        return buf.getvalue()
 
     def get_stats(self, *, tenant_id: str = "default") -> dict[str, int]:
         """Return aggregate counts across recorded tool calls for ``tenant_id``."""

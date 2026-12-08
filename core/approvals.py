@@ -1,7 +1,7 @@
-"""Hardened human-in-the-loop approval workflow.
+"""Hardened human-in-the-loop approval workflow (V2.1).
 
 Enforces:
-- Cryptographic SHA-256 binding to (tenant_id, session_id, agent_id, tool_name, arguments)
+- Cryptographic SHA-256 binding to (tenant_id, session_id, agent_id, tool_name, arguments, policy_version)
 - Mandatory expiration (PENDING/APPROVED -> EXPIRED)
 - Administrator-only approval decisions (agents cannot self-approve)
 - Atomic single-use consumption via BEGIN IMMEDIATE + conditional UPDATE
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 from typing import Any
 import uuid
@@ -24,8 +25,9 @@ def compute_payload_hash(
     agent_id: str,
     tool_name: str,
     arguments: dict[str, Any],
+    policy_version: str = "1",
 ) -> str:
-    """Bind approval to exact tenant, session, agent, tool, and canonical arguments."""
+    """Bind approval to tenant, session, agent, tool, canonical arguments, and policy version."""
     canonical = json.dumps(
         {
             "tenant_id": tenant_id,
@@ -33,10 +35,11 @@ def compute_payload_hash(
             "agent_id": agent_id,
             "tool_name": tool_name,
             "arguments": arguments,
+            "policy_version": str(policy_version),
         },
         sort_keys=True,
         separators=(",", ":"),
-        default=str,
+        allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -54,7 +57,7 @@ def _is_past(ts_iso: str | None) -> bool:
 
 
 class ApprovalManager:
-    """Atomic, payload-bound, expiring human approval queue."""
+    """Atomic, payload-bound, policy-version-locked, expiring human approval queue."""
 
     def __init__(self, store: ArchonStore, *, default_ttl_seconds: int = 300) -> None:
         self.store = store
@@ -71,11 +74,12 @@ class ApprovalManager:
         sanitized_args: dict[str, Any],
         reason: str,
         taint_status: str,
+        policy_version: str = "1",
         ttl_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """Create or return an unexpired PENDING approval request for exact payload."""
+        """Create or return an unexpired PENDING approval request for exact payload & policy version."""
         payload_hash = compute_payload_hash(
-            tenant_id, session_id, agent_id, tool_name, arguments
+            tenant_id, session_id, agent_id, tool_name, arguments, policy_version
         )
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
@@ -108,8 +112,8 @@ class ApprovalManager:
                 INSERT INTO approvals (
                     approval_id, tenant_id, session_id, agent_id, tool_name,
                     sanitized_args, payload_hash, reason, taint_status,
-                    status, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+                    status, created_at, expires_at, policy_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -123,6 +127,7 @@ class ApprovalManager:
                     taint_status,
                     now,
                     expires_at,
+                    str(policy_version),
                 ),
             )
             conn.commit()
@@ -205,11 +210,15 @@ class ApprovalManager:
         agent_id: str,
         tool_name: str,
         arguments: dict[str, Any],
+        policy_version: str = "1",
     ) -> tuple[bool, str]:
         """Atomically verify and consume a single-use APPROVED token."""
-        expected_hash = compute_payload_hash(
-            tenant_id, session_id, agent_id, tool_name, arguments
-        )
+        try:
+            expected_hash = compute_payload_hash(
+                tenant_id, session_id, agent_id, tool_name, arguments, policy_version
+            )
+        except (TypeError, ValueError):
+            return False, "Non-canonical approval payload (NaN/Infinity or non-JSON type rejected)."
         now = utc_now_iso()
         with self.store._lock, self.store.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -238,7 +247,14 @@ class ApprovalManager:
                 conn.rollback()
                 return False, "Approval agent mismatch: token was issued for a different agent."
 
-            if row["payload_hash"] != expected_hash:
+            if str(row["policy_version"]) != str(policy_version):
+                conn.rollback()
+                return (
+                    False,
+                    f"Approval policy version mismatch (issued under v{row['policy_version']}, current v{policy_version}).",
+                )
+
+            if not hmac.compare_digest(str(row["payload_hash"]), expected_hash):
                 conn.rollback()
                 return (
                     False,
@@ -298,6 +314,7 @@ class ApprovalManager:
             "tool_name": row["tool_name"],
             "sanitized_args": json.loads(row["sanitized_args"]),
             "payload_hash": row["payload_hash"],
+            "policy_version": str(row["policy_version"]),
             "reason": row["reason"],
             "taint_status": row["taint_status"],
             "status": row["status"],

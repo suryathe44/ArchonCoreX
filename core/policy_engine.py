@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 import yaml
 
+from core.decision_trace import DecisionCheckStep, ExplainableDecisionTrace
 from core.dlp import CustomDlpPattern, DataClassification, DlpScanner
 from core.taint_tracker import TaintStatus, TaintTracker
 
@@ -404,7 +405,14 @@ class PolicyEngine:
             rpm = min(rpm, sess_ovr.requests_per_minute)
         return rpm
 
-    def _check_rate_limit(self, tenant_id: str, session_id: str, agent_id: str) -> tuple[bool, str]:
+    def _check_rate_limit(
+        self,
+        tenant_id: str,
+        session_id: str,
+        agent_id: str,
+        *,
+        dry_run: bool = False,
+    ) -> tuple[bool, str]:
         now = time.monotonic()
         window = float(self.policy.rate_limits.window_seconds)
         limit = self._effective_rpm(agent_id, session_id)
@@ -430,8 +438,9 @@ class PolicyEngine:
                     f"max {max_total} total tool calls.",
                 )
 
-            timestamps.append(now)
-            self._session_totals[key] += 1
+            if not dry_run:
+                timestamps.append(now)
+                self._session_totals[key] += 1
             return True, ""
 
     def _make_eval(
@@ -505,27 +514,91 @@ class PolicyEngine:
         *,
         tenant_id: str = "default",
         agent_id: str = "unknown",
+        dry_run: bool = False,
     ) -> PolicyEvaluation:
         """Deterministically evaluate ``(tenant_id, agent_id, session_id, tool_name, arguments)``."""
+        evaluation, _ = self.evaluate_with_trace(
+            session_id,
+            tool_name,
+            arguments,
+            taint_tracker=taint_tracker,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            dry_run=dry_run,
+        )
+        return evaluation
+
+    def evaluate_with_trace(
+        self,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        taint_tracker: TaintTracker | None = None,
+        *,
+        tenant_id: str = "default",
+        agent_id: str = "unknown",
+        role: str = "agent",
+        correlation_id: str = "",
+        dry_run: bool = False,
+    ) -> tuple[PolicyEvaluation, ExplainableDecisionTrace]:
+        """Evaluate tool call and return both ``PolicyEvaluation`` and ``ExplainableDecisionTrace``."""
         args = arguments if isinstance(arguments, dict) else {}
         taint_status = (
             taint_tracker.get_status(session_id, tenant_id=tenant_id).value
             if taint_tracker is not None
             else TaintStatus.CLEAN.value
         )
+        checks: list[DecisionCheckStep] = [
+            DecisionCheckStep(
+                stage="authentication",
+                passed=True,
+                outcome="PASS",
+                rule_id="auth.verified",
+                detail=f"Authenticated tenant='{tenant_id}', agent='{agent_id}', role='{role}'.",
+            )
+        ]
+        triggered_rules: list[str] = []
+        failure_reasons: list[str] = []
+
+        def _finish(ev: PolicyEvaluation) -> tuple[PolicyEvaluation, ExplainableDecisionTrace]:
+            if ev.rule_id not in triggered_rules:
+                triggered_rules.append(ev.rule_id)
+            if ev.decision != Decision.ALLOW and ev.reason not in failure_reasons:
+                failure_reasons.append(ev.reason)
+            trace = ExplainableDecisionTrace(
+                correlation_id=correlation_id,
+                dry_run=dry_run,
+                simulated=dry_run or ev.simulated,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                role=role,
+                session_id=session_id,
+                tool_name=tool_name,
+                policy_version=ev.policy_version,
+                taint_status=ev.taint_status,
+                dlp_classification=ev.dlp_classification,
+                final_decision=ev.decision.value,
+                executed=False,
+                triggered_rules=triggered_rules,
+                failure_reasons=failure_reasons,
+                checks=checks,
+            )
+            return ev, trace
 
         if not session_id or not isinstance(session_id, str) or not session_id.strip():
-            return self._make_eval(
+            ev = self._make_eval(
                 decision=Decision.DENY,
                 reason="Invalid or empty session_id.",
                 rule_id="session.invalid",
                 taint_status=taint_status,
                 agent_id=agent_id,
             )
+            checks.append(DecisionCheckStep(stage="session", passed=False, outcome="DENY", rule_id=ev.rule_id, detail=ev.reason))
+            return _finish(ev)
 
         payload_bytes = len(json.dumps(args, default=str).encode("utf-8"))
         if payload_bytes > self.policy.max_payload_bytes:
-            return self._make_eval(
+            ev = self._make_eval(
                 decision=Decision.DENY,
                 reason=(
                     f"Payload size ({payload_bytes} bytes) exceeds policy limit "
@@ -535,43 +608,53 @@ class PolicyEngine:
                 taint_status=taint_status,
                 agent_id=agent_id,
             )
+            checks.append(DecisionCheckStep(stage="payload_limit", passed=False, outcome="DENY", rule_id=ev.rule_id, detail=ev.reason))
+            return _finish(ev)
+        checks.append(DecisionCheckStep(stage="payload_limit", passed=True, outcome="PASS", rule_id="payload.within_limit", detail=f"{payload_bytes} bytes <= {self.policy.max_payload_bytes} bytes."))
 
-        within_limit, rate_reason = self._check_rate_limit(tenant_id, session_id, agent_id)
+        within_limit, rate_reason = self._check_rate_limit(
+            tenant_id, session_id, agent_id, dry_run=dry_run
+        )
         if not within_limit:
-            return self._make_eval(
+            ev = self._make_eval(
                 decision=Decision.DENY,
                 reason=rate_reason,
                 rule_id="rate_limit.exceeded",
                 taint_status=taint_status,
                 agent_id=agent_id,
             )
+            checks.append(DecisionCheckStep(stage="rate_limit", passed=False, outcome="DENY", rule_id=ev.rule_id, detail=ev.reason))
+            return _finish(ev)
+        checks.append(DecisionCheckStep(stage="rate_limit", passed=True, outcome="PASS", rule_id="rate_limit.ok", detail="Session within rate limit."))
 
         known_tools = {"read_file", "http_get", "http_post", "send_email", "run_shell"}
         if tool_name not in known_tools:
-            return self._make_eval(
+            ev = self._make_eval(
                 decision=self.policy.default_action,
                 reason=f"Tool '{tool_name}' is not in the allowlist (default-deny policy).",
                 rule_id="default_deny.unknown_tool",
                 taint_status=taint_status,
                 agent_id=agent_id,
             )
+            checks.append(DecisionCheckStep(stage="policy_schema_and_params", passed=False, outcome=ev.decision.value, rule_id=ev.rule_id, detail=ev.reason))
+            return _finish(ev)
 
-        # Reject unexpected/unknown keys in tool arguments via strict Pydantic schema.
         schema_cls = _TOOL_ARG_SCHEMAS[tool_name]
         try:
             schema_cls.model_validate(args)
         except ValidationError as exc:
-            # Preserve specialized rule IDs when required keys are missing/invalid
             extra_errors = [e for e in exc.errors() if e.get("type") == "extra_forbidden"]
             if extra_errors:
                 bad_keys = ", ".join(str(e["loc"][-1]) for e in extra_errors)
-                return self._make_eval(
+                ev = self._make_eval(
                     decision=Decision.DENY,
                     reason=f"Unexpected argument(s) '{bad_keys}' rejected by {tool_name} schema.",
                     rule_id=f"{tool_name}.invalid_schema",
                     taint_status=taint_status,
                     agent_id=agent_id,
                 )
+                checks.append(DecisionCheckStep(stage="policy_schema_and_params", passed=False, outcome="DENY", rule_id=ev.rule_id, detail=ev.reason))
+                return _finish(ev)
 
         if tool_name == "read_file":
             eval_result = self._validate_read_file(args, taint_status, agent_id)
@@ -588,10 +671,19 @@ class PolicyEngine:
         else:
             eval_result = self._validate_run_shell(args, taint_status, agent_id)
 
+        triggered_rules.append(eval_result.rule_id)
+        checks.append(
+            DecisionCheckStep(
+                stage="policy_schema_and_params",
+                passed=eval_result.decision != Decision.DENY,
+                outcome=eval_result.decision.value,
+                rule_id=eval_result.rule_id,
+                detail=eval_result.reason,
+            )
+        )
         if eval_result.decision == Decision.DENY:
-            return eval_result
+            return _finish(eval_result)
 
-        # Apply per-agent and per-session restrictions (cannot relax a DENY, only tighten)
         for scope_label, ovr in (
             ("Agent", self.policy.agent_policies.get(agent_id)),
             ("Session", self.policy.session_policies.get(session_id)),
@@ -604,12 +696,21 @@ class PolicyEngine:
                 agent_id=agent_id,
             )
             if scoped_eval is not None:
+                triggered_rules.append(scoped_eval.rule_id)
+                checks.append(
+                    DecisionCheckStep(
+                        stage=f"{scope_label.lower()}_policy",
+                        passed=scoped_eval.decision != Decision.DENY,
+                        outcome=scoped_eval.decision.value,
+                        rule_id=scoped_eval.rule_id,
+                        detail=scoped_eval.reason,
+                    )
+                )
                 if scoped_eval.decision == Decision.DENY:
-                    return scoped_eval
+                    return _finish(scoped_eval)
                 if scoped_eval.decision == Decision.REQUIRE_APPROVAL:
                     eval_result = scoped_eval
 
-        # Enforce lethal-trifecta taint checks for sensitive outbound tools.
         if taint_tracker is not None:
             blocked, taint_reason = taint_tracker.is_outbound_blocked(
                 session_id,
@@ -618,20 +719,22 @@ class PolicyEngine:
                 tenant_id=tenant_id,
             )
             if blocked:
-                return self._make_eval(
+                ev = self._make_eval(
                     decision=Decision.DENY,
                     reason=taint_reason,
                     rule_id=f"taint.blocked.{tool_name}",
                     taint_status=taint_status,
                     agent_id=agent_id,
                 )
+                checks.append(DecisionCheckStep(stage="taint_check", passed=False, outcome="DENY", rule_id=ev.rule_id, detail=ev.reason))
+                return _finish(ev)
+        checks.append(DecisionCheckStep(stage="taint_check", passed=True, outcome="PASS", rule_id="taint.cleared", detail=f"Session taint status '{taint_status}' permits '{tool_name}'."))
 
-        # Outbound DLP / secret leak & classification check.
         if self.policy.dlp.enabled and tool_name in self.policy.dlp.scan_tools:
             scan = self._dlp.scan_arguments(args)
             if scan.has_findings:
                 labels = ", ".join(sorted({f.label for f in scan.findings}))
-                return self._make_eval(
+                ev = self._make_eval(
                     decision=self.policy.dlp.action,
                     reason=(
                         f"Outbound DLP detected {scan.highest_classification.value} data "
@@ -642,8 +745,11 @@ class PolicyEngine:
                     agent_id=agent_id,
                     dlp_classification=scan.highest_classification.value,
                 )
+                checks.append(DecisionCheckStep(stage="dlp_scan", passed=False, outcome=ev.decision.value, rule_id=ev.rule_id, detail=ev.reason))
+                return _finish(ev)
+        checks.append(DecisionCheckStep(stage="dlp_scan", passed=True, outcome="PASS", rule_id="dlp.clean", detail="No sensitive DLP patterns detected."))
 
-        return eval_result
+        return _finish(eval_result)
 
     def _validate_read_file(
         self, args: dict[str, Any], taint_status: str, agent_id: str

@@ -148,6 +148,7 @@ class ArchonStore:
                     decided_at TEXT,
                     consumed_at TEXT,
                     consumed_by_agent TEXT,
+                    policy_version TEXT NOT NULL DEFAULT '1',
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
 
@@ -184,7 +185,8 @@ class ArchonStore:
                     policy_version TEXT NOT NULL DEFAULT '1',
                     dlp_classification TEXT NOT NULL DEFAULT 'PUBLIC',
                     prev_hash TEXT NOT NULL DEFAULT '',
-                    record_hash TEXT NOT NULL DEFAULT ''
+                    record_hash TEXT NOT NULL DEFAULT '',
+                    correlation_id TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS local_ai_configs (
@@ -212,6 +214,7 @@ class ArchonStore:
             self._ensure_column(conn, "approvals", "expires_at", "TEXT NOT NULL DEFAULT '9999-12-31T23:59:59+00:00'")
             self._ensure_column(conn, "approvals", "consumed_at", "TEXT")
             self._ensure_column(conn, "approvals", "consumed_by_agent", "TEXT")
+            self._ensure_column(conn, "approvals", "policy_version", "TEXT NOT NULL DEFAULT '1'")
 
             self._ensure_column(conn, "vault_secrets", "key_version", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(conn, "vault_secrets", "revoked", "INTEGER NOT NULL DEFAULT 0")
@@ -225,6 +228,7 @@ class ArchonStore:
             self._ensure_column(conn, "audit_logs", "dlp_classification", "TEXT NOT NULL DEFAULT 'PUBLIC'")
             self._ensure_column(conn, "audit_logs", "prev_hash", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "audit_logs", "record_hash", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "audit_logs", "correlation_id", "TEXT NOT NULL DEFAULT ''")
 
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_audit_tenant_id ON audit_logs (tenant_id, id DESC)"

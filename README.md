@@ -1,6 +1,6 @@
-# ArchonCoreX V2 — Deterministic AI-Agent Permission Security Gateway
+# ArchonCoreX V2.1 — Deterministic AI-Agent Permission Security Gateway
 
-**ArchonCoreX V2** is a zero-trust, multi-tenant AI-agent permission firewall, persistent taint tracker, DLP classifier, encrypted credential vault, and MCP/tool-call proxy built in Python (FastAPI). Every security decision is deterministic and enforced outside the LLM.
+**ArchonCoreX V2.1** is a zero-trust, multi-tenant AI-agent permission firewall, policy simulator, persistent taint tracker, DLP classifier, encrypted credential vault, and MCP/tool-call proxy built in Python (FastAPI). Every security decision is deterministic and enforced outside the LLM.
 
 ## Architecture
 
@@ -29,7 +29,8 @@ archoncorex/
 │   ├── test_security.py           # Core sandbox & lethal-trifecta security tests
 │   ├── test_saas.py               # SaaS workflow, vault, approvals & SDK tests
 │   ├── test_security_v2.py        # 25-point enterprise security hardening test suite
-│   └── test_local_ai.py           # Local AI integration, adapter & explanation tests
+│   ├── test_local_ai.py           # Local AI integration, adapter & explanation tests
+│   └── test_security_lab_v21.py   # V2.1 Policy Simulator, traces, monitoring & export lab
 ├── server.py                      # FastAPI gateway, DNS-pinned HTTP connector & MCP JSON-RPC proxy
 ├── Dockerfile                     # Non-root hardened container with healthcheck
 └── docker-compose.yml             # Production-hardened Compose stack
@@ -37,6 +38,10 @@ archoncorex/
 
 ## Documentation Index
 
+- [Threat Model](docs/threat-model.md)
+- [API Reference](docs/api-reference.md)
+- [Python SDK, FastAPI & Local LLM Guide](docs/sdk-guide.md)
+- [Storage, Migrations & Backup](docs/database-migrations-backup.md)
 - [Security Audit](docs/security-audit.md)
 - [Zero-Trust Architecture](docs/zero-trust-architecture.md)
 - [Tenant Isolation](docs/tenant-isolation.md)
