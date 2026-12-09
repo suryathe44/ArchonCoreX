@@ -123,6 +123,16 @@ class ArchonStore:
                     manual_override INTEGER NOT NULL DEFAULT 0,
                     override_by TEXT,
                     override_reason TEXT,
+                    owner_agent_id TEXT NOT NULL DEFAULT '',
+                    ephemeral INTEGER NOT NULL DEFAULT 0,
+                    trust_level TEXT NOT NULL DEFAULT 'TRUSTED',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    workflow_context TEXT NOT NULL DEFAULT '{}',
+                    expires_at TEXT,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    revoked_by TEXT,
+                    revoke_reason TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, session_id),
@@ -208,6 +218,16 @@ class ArchonStore:
             self._ensure_column(conn, "sessions", "propagation_history", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "sessions", "blocked_actions", "TEXT NOT NULL DEFAULT '[]'")
             self._ensure_column(conn, "sessions", "override_history", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "sessions", "owner_agent_id", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "sessions", "ephemeral", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "sessions", "trust_level", "TEXT NOT NULL DEFAULT 'TRUSTED'")
+            self._ensure_column(conn, "sessions", "step_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "sessions", "workflow_context", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "sessions", "expires_at", "TEXT")
+            self._ensure_column(conn, "sessions", "revoked", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "sessions", "revoked_at", "TEXT")
+            self._ensure_column(conn, "sessions", "revoked_by", "TEXT")
+            self._ensure_column(conn, "sessions", "revoke_reason", "TEXT")
 
             self._ensure_column(conn, "approvals", "agent_id", "TEXT NOT NULL DEFAULT 'unknown'")
             self._ensure_column(conn, "approvals", "decided_by_key_id", "TEXT")

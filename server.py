@@ -33,6 +33,7 @@ from core.local_llm import (
 )
 from core.mcp import MCP_TOOL_REGISTRY, validate_mcp_tool_output
 from core.monitoring import AgentMonitor, MetricsCollector
+from core.session_manager import WorkflowSessionManager
 from core.policy_engine import (
     Decision,
     HttpPolicy,
@@ -458,6 +459,7 @@ def create_app(
     dashboard_enabled: bool | None = None,
     http_transport: httpx.BaseTransport | None = None,
     llm_transport: httpx.BaseTransport | None = None,
+    session_ttl_seconds: int | None = None,
 ) -> FastAPI:
     """Create and configure a hardened multi-tenant FastAPI ArchonCoreX V2 instance."""
     resolved_policy_path = Path(policy_path).resolve()
@@ -488,6 +490,16 @@ def create_app(
     auth_manager.bootstrap_default_keys("default")
 
     taint_tracker = TaintTracker(store=store)
+    resolved_ttl = (
+        session_ttl_seconds
+        if session_ttl_seconds is not None
+        else int(os.environ.get("ARCHON_SESSION_TTL_SECONDS", "3600"))
+    )
+    session_manager = WorkflowSessionManager(
+        store=store,
+        default_ttl_seconds=resolved_ttl,
+        ephemeral_ttl_seconds=60,
+    )
     vault = CredentialVault(
         store=store,
         master_key=master_key,
@@ -571,6 +583,7 @@ def create_app(
         req: ToolExecuteRequest,
         *,
         correlation_id: str = "",
+        ephemeral_session: bool = False,
     ) -> JSONResponse:
         req_t0 = time.perf_counter()
 
@@ -596,6 +609,44 @@ def create_app(
                         "reason": "Monthly tool-call quota exceeded for tenant plan.",
                     },
                 )
+            )
+
+        sess_ok, sess_rule, sess_err, _ = session_manager.validate_and_touch(
+            tenant_id=auth.tenant_id,
+            session_id=req.session_id,
+            agent_id=auth.key_id,
+            role=auth.role,
+            ephemeral=ephemeral_session,
+        )
+        if not sess_ok:
+            audit_logger.log_attempt(
+                tenant_id=auth.tenant_id,
+                event_type="SESSION_REJECTED",
+                session_id=req.session_id,
+                agent_id=auth.key_id,
+                tool_name=req.tool_name,
+                sanitized_args={},
+                taint_status="N/A",
+                decision=Decision.DENY.value,
+                reason=sess_err,
+                execution_status="BLOCKED",
+                correlation_id=correlation_id,
+            )
+            return _done(
+                JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "PolicyViolation",
+                        "correlation_id": correlation_id,
+                        "decision": Decision.DENY.value,
+                        "rule_id": sess_rule,
+                        "session_id": req.session_id,
+                        "tool_name": req.tool_name,
+                        "reason": sess_err,
+                    },
+                ),
+                None,
+                Decision.DENY.value,
             )
 
         engine = get_tenant_engine(auth.tenant_id)
@@ -719,6 +770,15 @@ def create_app(
                     if evaluation.decision == Decision.DENY
                     else "SHADOW_WOULD_REQUIRE_APPROVAL"
                 )
+                sess_after = session_manager.record_step(
+                    tenant_id=auth.tenant_id,
+                    session_id=req.session_id,
+                    tool_name=req.tool_name,
+                    decision=evaluation.decision.value,
+                    rule_id=evaluation.rule_id,
+                    taint_propagated=False,
+                    sanitized_summary={"mode": "shadow", "status": shadow_status},
+                )
                 audit_logger.log_attempt(
                     tenant_id=auth.tenant_id,
                     event_type="TOOL_CALL",
@@ -751,6 +811,10 @@ def create_app(
                             "session_id": req.session_id,
                             "tool_name": req.tool_name,
                             "taint_status": evaluation.taint_status,
+                            "trust_level": (sess_after or {}).get("trust_level", "TRUSTED"),
+                            "step_count": (sess_after or {}).get("step_count", 0),
+                            "ephemeral": bool((sess_after or {}).get("ephemeral", ephemeral_session)),
+                            "workflow_context": (sess_after or {}).get("workflow_context", {}),
                             "dlp_classification": evaluation.dlp_classification,
                             "reason": evaluation.reason,
                             "decision_trace": trace.model_dump(),
@@ -761,6 +825,15 @@ def create_app(
                 )
 
             if evaluation.decision == Decision.DENY:
+                session_manager.record_step(
+                    tenant_id=auth.tenant_id,
+                    session_id=req.session_id,
+                    tool_name=req.tool_name,
+                    decision=evaluation.decision.value,
+                    rule_id=evaluation.rule_id,
+                    taint_propagated=False,
+                    sanitized_summary={"status": "BLOCKED"},
+                )
                 event_kind = "DLP_DETECTED" if evaluation.rule_id.startswith("dlp.") else "TOOL_CALL"
                 audit_logger.log_attempt(
                     tenant_id=auth.tenant_id,
@@ -810,6 +883,15 @@ def create_app(
                 )
 
             # REQUIRE_APPROVAL in ENFORCE mode -> enqueue human approval request
+            session_manager.record_step(
+                tenant_id=auth.tenant_id,
+                session_id=req.session_id,
+                tool_name=req.tool_name,
+                decision=evaluation.decision.value,
+                rule_id=evaluation.rule_id,
+                taint_propagated=False,
+                sanitized_summary={"status": "PENDING_APPROVAL"},
+            )
             apr = approvals.create_request(
                 tenant_id=auth.tenant_id,
                 session_id=req.session_id,
@@ -927,6 +1009,8 @@ def create_app(
             or (req.tool_name == "http_get" and engine.policy.tools.http_get.taint_on_call)
             or (req.tool_name == "http_post" and engine.policy.tools.http_post.taint_on_call)
         )
+        taint_applied = False
+        provenance_src: str | None = None
         if should_taint:
             if req.tool_name in {"http_get", "http_post"}:
                 url = str(req.arguments.get("url", ""))
@@ -948,6 +1032,8 @@ def create_app(
                         reason=f"External content ingested via {req.tool_name}",
                         agent_id=auth.key_id,
                     )
+                    taint_applied = True
+                    provenance_src = url
             else:
                 detail = str(
                     req.arguments.get("path")
@@ -963,6 +1049,8 @@ def create_app(
                     reason=f"Untrusted content ingested via configured taint source '{req.tool_name}'",
                     agent_id=auth.key_id,
                 )
+                taint_applied = True
+                provenance_src = detail
 
         post_taint_status = taint_tracker.get_status(
             req.session_id, tenant_id=auth.tenant_id
@@ -1009,6 +1097,17 @@ def create_app(
             correlation_id=correlation_id,
         )
 
+        sess_updated = session_manager.record_step(
+            tenant_id=auth.tenant_id,
+            session_id=req.session_id,
+            tool_name=req.tool_name,
+            decision=evaluation.decision.value,
+            rule_id=evaluation.rule_id,
+            taint_propagated=taint_applied,
+            provenance_source=provenance_src,
+            sanitized_summary={"arg_keys": sorted(sanitized_args.keys())},
+        )
+
         trace.executed = True
         trace.taint_status = post_taint_status
         return _done(
@@ -1025,6 +1124,10 @@ def create_app(
                     "session_id": req.session_id,
                     "tool_name": req.tool_name,
                     "taint_status": post_taint_status,
+                    "trust_level": sess_updated["trust_level"] if sess_updated else "TRUSTED",
+                    "step_count": sess_updated["step_count"] if sess_updated else 1,
+                    "ephemeral": sess_updated["ephemeral"] if sess_updated else ephemeral_session,
+                    "workflow_context": sess_updated["workflow_context"] if sess_updated else {},
                     "reason": evaluation.reason,
                     "result": result,
                     "decision_trace": trace.model_dump(),
@@ -1133,12 +1236,14 @@ def create_app(
                 {"rule_id": "mcp.tool_not_allowlisted", "tool_name": clean_tool},
             )
 
+        is_ephemeral = False
         if "session_id" in rpc.params:
             raw_session = rpc.params.get("session_id")
         elif "x-session-id" in request.headers:
             raw_session = request.headers.get("x-session-id")
         else:
             raw_session = f"mcp-ephem-{uuid.uuid4().hex[:12]}"
+            is_ephemeral = True
 
         if not isinstance(raw_session, str) or not raw_session.strip() or len(raw_session) > 128:
             return _mcp_err(400, -32602, "Invalid params: malformed session_id.")
@@ -1150,7 +1255,12 @@ def create_app(
             arguments=arguments,
             approval_id=str(approval_id) if approval_id else None,
         )
-        resp = _run_tool_pipeline(auth, tool_req, correlation_id=corr_id)
+        resp = _run_tool_pipeline(
+            auth,
+            tool_req,
+            correlation_id=corr_id,
+            ephemeral_session=is_ephemeral,
+        )
         payload = json.loads(resp.body.decode("utf-8"))
 
         if resp.status_code == 200:
@@ -1171,6 +1281,10 @@ def create_app(
                         "archon": {
                             "correlation_id": corr_id,
                             "session_id": tool_req.session_id,
+                            "ephemeral": bool(payload.get("ephemeral", is_ephemeral)),
+                            "step_count": payload.get("step_count", 0),
+                            "trust_level": payload.get("trust_level", "TRUSTED"),
+                            "workflow_context": payload.get("workflow_context", {}),
                             "permission_scope": mcp_spec.permission_scope,
                             "taint_propagated": mcp_spec.taints_output and not is_shadow_sim,
                             "simulated": is_shadow_sim,
@@ -1488,6 +1602,78 @@ def create_app(
             execution_status="OVERRIDDEN" if payload.grant else "REVOKED",
         )
         return JSONResponse(status_code=200, content={"session": state.to_dict()})
+
+    @app.get("/v1/sessions/{session_id}")
+    async def get_session_state(request: Request, session_id: str) -> JSONResponse:
+        auth = _authenticate_and_audit(request)
+        ok, err_code, sess = session_manager.get_session(
+            tenant_id=auth.tenant_id,
+            session_id=session_id,
+            agent_id=auth.key_id,
+            role=auth.role,
+        )
+        if not ok:
+            status_code = 404 if err_code == "session.not_found" else 403
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "error": "SessionAccessDenied" if status_code == 403 else "NotFound",
+                    "rule_id": err_code,
+                    "session_id": session_id,
+                },
+            )
+        return JSONResponse(status_code=200, content={"session": sess})
+
+    @app.post("/v1/sessions/{session_id}/revoke")
+    async def revoke_workflow_session(request: Request, session_id: str) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        reason = "Revoked by administrator."
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("reason"), str) and body["reason"].strip():
+                reason = body["reason"].strip()
+        except Exception:
+            pass
+        actor_label = f"{auth.key_name} ({auth.key_id})"
+        revoked = session_manager.revoke_session(
+            tenant_id=auth.tenant_id,
+            session_id=session_id,
+            revoked_by=actor_label,
+            reason=reason,
+        )
+        if revoked is None:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        audit_logger.log_attempt(
+            tenant_id=auth.tenant_id,
+            event_type="SESSION_REVOKED",
+            session_id=session_id,
+            agent_id=auth.key_id,
+            tool_name="session_manager",
+            sanitized_args={"revoked_by": actor_label},
+            taint_status=revoked.get("status", "CLEAN"),
+            decision=Decision.DENY.value,
+            reason=reason,
+            execution_status="REVOKED",
+        )
+        return JSONResponse(status_code=200, content={"session": revoked})
+
+    @app.post("/v1/sessions/cleanup")
+    async def cleanup_expired_workflow_sessions(request: Request) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        removed = session_manager.cleanup_expired_sessions(tenant_id=auth.tenant_id)
+        audit_logger.log_attempt(
+            tenant_id=auth.tenant_id,
+            event_type="SESSION_CLEANUP",
+            session_id="system",
+            agent_id=auth.key_id,
+            tool_name="session_manager",
+            sanitized_args={"deleted_count": removed},
+            taint_status="CLEAN",
+            decision=Decision.ALLOW.value,
+            reason=f"Cleaned up {removed} expired session(s).",
+            execution_status="COMPLETED",
+        )
+        return JSONResponse(status_code=200, content={"deleted_count": removed})
 
     @app.get("/v1/vault/secrets")
     async def list_vault_secrets(request: Request) -> JSONResponse:

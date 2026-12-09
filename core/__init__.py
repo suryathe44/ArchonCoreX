@@ -15,6 +15,7 @@ from core.local_llm import (
 )
 from core.mcp import MCP_TOOL_REGISTRY, McpToolSpec, validate_mcp_tool_output
 from core.monitoring import AgentMonitor, MetricsCollector
+from core.session_manager import WorkflowSessionManager
 from core.policy_engine import (
     Decision,
     HttpPolicy,
@@ -62,6 +63,7 @@ __all__ = [
     "SessionState",
     "TaintStatus",
     "TaintTracker",
+    "WorkflowSessionManager",
     "create_database_backend",
     "explain_security_decision",
     "validate_mcp_tool_output",
