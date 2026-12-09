@@ -36,3 +36,21 @@ Internal regression tests verify that fixes behave as intended under synthetic t
 - **Implemented Remediation:** Removed `default=str` and enabled `allow_nan=False` in `compute_payload_hash` so `NaN`, `Infinity`, and non-JSON-serializable types raise `ValueError`/`TypeError` deterministically (handled fail-closed in `verify_and_consume`). Replaced `!=` with `hmac.compare_digest(str(row["payload_hash"]), expected_hash)`.
 - **Regression Evidence:** `tests/test_security_lab_v21.py::test_peer_review_seam_fixes_taint_mcp_and_approval_canonicalization` verifies `ValueError` on `float("nan")` and `TypeError` on non-JSON objects in `compute_payload_hash`, alongside `tests/test_security_v2.py` approval lifecycle & concurrency tests.
 - **Status:** Remediated & internally verified (pending external re-validation).
+
+---
+
+## Sprint 1 Follow-Up: MCP Session Persistence & Ephemeral Isolation (`feat/mcp-session-persistence`)
+
+- **Branch:** `feat/mcp-session-persistence` (commits `93d6999`, `e121e17`)
+- **Validation Package:** [External Validation Package](EXTERNAL_VALIDATION_PACKAGE.md)
+- **Independent Re-Validation Status:** Pending external validation by Christian Lamas
+
+### Implemented Enhancements (Internally Verified via Synthetic Tests)
+1. **Persistent Multi-Step MCP Workflow Context (`core/session_manager.py`, `core/storage.py`)**:
+   - Extended `sessions` with `owner_agent_id`, `ephemeral`, `trust_level`, `step_count`, `workflow_context`, `expires_at`, `revoked`, `revoked_at`, `revoked_by`, `revoke_reason`.
+   - Enforces monotonic Biba `LOW` integrity (`TRUSTED -> LOW`), sanitized `workflow_context` (capped at 32 KiB, `provenance_source` capped at 256 chars), and sliding TTL persistence across restarts.
+2. **Atomic Ephemeral Single-Use Reservation (`core/session_manager.py`)**:
+   - Unattributed MCP calls (`mcp-ephem-*`) are inserted atomically with `ephemeral=1, step_count=1` inside `BEGIN IMMEDIATE` so concurrent requests targeting the same ephemeral ID cannot pass `validate_and_touch()` twice (`session.ephemeral_exhausted`).
+3. **Tenant & Owner-Agent Isolation + Lifecycle Controls (`server.py`)**:
+   - Non-admin callers cannot access or hijack another agent's `session_id` (`403 session.ownership_mismatch`).
+   - Added `GET /v1/sessions/{session_id}`, `POST /v1/sessions/{session_id}/revoke`, and `POST /v1/sessions/cleanup`.

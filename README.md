@@ -13,6 +13,7 @@ archoncorex/
 │   ├── auth.py                    # Zero-trust API key auth (SHA-256), expiration, revocation, RBAC
 │   ├── policy_engine.py           # Versioned policy engine, strict tool schemas, agent/session overrides
 │   ├── taint_tracker.py           # Persistent taint provenance, propagation & admin override history
+│   ├── session_manager.py         # Atomic multi-step & ephemeral MCP workflow session lifecycle
 │   ├── dlp.py                     # Data classification (PUBLIC..SECRET), Luhn, custom regex & redaction
 │   ├── approvals.py               # Atomic single-use SHA-256 payload-bound expiring approval queue
 │   ├── vault.py                   # PBKDF2 + Fernet encrypted vault with key rotation & revocation
@@ -30,7 +31,8 @@ archoncorex/
 │   ├── test_saas.py               # SaaS workflow, vault, approvals & SDK tests
 │   ├── test_security_v2.py        # 25-point enterprise security hardening test suite
 │   ├── test_local_ai.py           # Local AI integration, adapter & explanation tests
-│   └── test_security_lab_v21.py   # V2.1 Policy Simulator, traces, monitoring & export lab
+│   ├── test_security_lab_v21.py   # V2.1 Policy Simulator, traces, monitoring & export lab
+│   └── test_mcp_session_persistence.py  # Multi-step MCP session, ephemeral race & revocation tests
 ├── server.py                      # FastAPI gateway, DNS-pinned HTTP connector & MCP JSON-RPC proxy
 ├── Dockerfile                     # Non-root hardened container with healthcheck
 └── docker-compose.yml             # Production-hardened Compose stack
@@ -40,6 +42,7 @@ archoncorex/
 
 - [Threat Model](docs/threat-model.md)
 - [External Security Reviews](docs/EXTERNAL_SECURITY_REVIEWS.md)
+- [External Validation Package](docs/EXTERNAL_VALIDATION_PACKAGE.md)
 - [API Reference](docs/api-reference.md)
 - [Python SDK, FastAPI & Local LLM Guide](docs/sdk-guide.md)
 - [Storage, Migrations & Backup](docs/database-migrations-backup.md)
@@ -99,4 +102,6 @@ Configure and query any OpenAI-compatible local LLM through ArchonCoreX:
 
 ```bash
 pytest -v
+# On Windows (if temp junction permissions occur):
+pytest -v --basetemp=.pytest_tmp
 ```
