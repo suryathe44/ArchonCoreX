@@ -465,3 +465,74 @@ def test_12_existing_mcp_security_behavior_remains_intact(tmp_path: Path) -> Non
     )
     assert unknown_tool.status_code == 403
     assert unknown_tool.json()["error"]["data"]["rule_id"] == "mcp.tool_not_allowlisted"
+
+
+def test_13_ephemeral_single_use_race_is_atomic(tmp_path: Path) -> None:
+    import threading
+    from core.session_manager import WorkflowSessionManager
+    from core.storage import ArchonStore
+
+    store = ArchonStore(tmp_path / "ephem_race.db")
+    store.ensure_tenant("default", name="Default")
+    mgr = WorkflowSessionManager(store)
+    barrier = threading.Barrier(8)
+
+    def _race_worker(_: int) -> tuple[bool, str]:
+        barrier.wait()
+        ok, rule_id, _, _ = mgr.validate_and_touch(
+            tenant_id="default",
+            session_id="mcp-ephem-race-001",
+            agent_id="key-agent-1",
+            role="agent",
+            ephemeral=True,
+        )
+        return ok, rule_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_race_worker, range(8)))
+
+    allowed = [r for r in results if r[0]]
+    rejected = [r for r in results if not r[0]]
+    assert len(allowed) == 1
+    assert allowed[0][1] == "session.created"
+    assert len(rejected) == 7
+    assert all(r[1] == "session.ephemeral_exhausted" for r in rejected)
+
+
+def test_14_concurrent_revocation_blocks_subsequent_calls(tmp_path: Path) -> None:
+    client, _, _ = _create_test_app(tmp_path)
+    tenants = _setup_tenants(client)
+    alpha_agent = {"X-API-Key": tenants["tenant_alpha"]["agent_key"]}
+    alpha_admin = {"X-API-Key": tenants["tenant_alpha"]["admin_key"]}
+
+    init_resp = _mcp_call(
+        client,
+        alpha_agent,
+        tool_name="read_file",
+        arguments={"path": "notes.txt"},
+        session_id="wf-revoke-race",
+    )
+    assert init_resp.status_code == 200
+
+    rev_resp = client.post(
+        "/v1/sessions/wf-revoke-race/revoke",
+        headers=alpha_admin,
+        json={"reason": "Concurrent security containment"},
+    )
+    assert rev_resp.status_code == 200
+
+    def _post_revoke_worker(idx: int) -> tuple[int, str]:
+        r = _mcp_call(
+            client,
+            alpha_agent,
+            tool_name="read_file",
+            arguments={"path": "notes.txt"},
+            session_id="wf-revoke-race",
+            rpc_id=idx,
+        )
+        return r.status_code, r.json()["error"]["data"]["rule_id"]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(_post_revoke_worker, range(1, 7)))
+
+    assert all(status == 403 and rule == "session.revoked" for status, rule in outcomes)

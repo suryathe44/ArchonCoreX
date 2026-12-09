@@ -90,6 +90,7 @@ class WorkflowSessionManager:
                     "last_decision": None,
                     "provenance": [],
                 }
+                initial_step_count = 1 if ephemeral else 0
                 conn.execute(
                     """
                     INSERT INTO sessions (
@@ -98,13 +99,14 @@ class WorkflowSessionManager:
                         manual_override, owner_agent_id, ephemeral, trust_level,
                         step_count, workflow_context, expires_at, revoked,
                         created_at, updated_at
-                    ) VALUES (?, ?, 'CLEAN', NULL, '[]', '[]', '[]', '[]', 0, ?, ?, 'TRUSTED', 0, ?, ?, 0, ?, ?)
+                    ) VALUES (?, ?, 'CLEAN', NULL, '[]', '[]', '[]', '[]', 0, ?, ?, 'TRUSTED', ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         tenant_id,
                         session_id,
                         agent_id,
                         1 if ephemeral else 0,
+                        initial_step_count,
                         json.dumps(init_ctx),
                         expires_at,
                         now,
@@ -230,22 +232,29 @@ class WorkflowSessionManager:
                     {
                         "timestamp": now,
                         "tool_name": tool_name,
-                        "source": provenance_source,
+                        "source": str(provenance_source)[:256],
                         "integrity": "LOW",
                     }
                 )
                 ctx["provenance"] = prov[-25:]
 
+            serialized_ctx = json.dumps(ctx, sort_keys=True)
+            if len(serialized_ctx.encode("utf-8")) > 32768:
+                ctx["steps"] = list(ctx.get("steps", []))[-5:]
+                ctx["provenance"] = list(ctx.get("provenance", []))[-5:]
+                ctx["tools_used"] = list(ctx.get("tools_used", []))[-10:]
+                serialized_ctx = json.dumps(ctx, sort_keys=True)
+
             conn.execute(
                 """
                 UPDATE sessions
-                SET step_count = step_count + 1,
+                SET step_count = CASE WHEN ephemeral = 1 THEN 1 ELSE step_count + 1 END,
                     workflow_context = ?,
                     trust_level = ?,
                     updated_at = ?
                 WHERE tenant_id = ? AND session_id = ?
                 """,
-                (json.dumps(ctx, sort_keys=True), new_trust, now, tenant_id, session_id),
+                (serialized_ctx, new_trust, now, tenant_id, session_id),
             )
             conn.commit()
             updated = conn.execute(
