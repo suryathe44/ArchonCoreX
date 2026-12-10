@@ -4,6 +4,18 @@ Chronological engineering milestone log for **ArchonCoreX**. Earlier baseline en
 
 ---
 
+## 2026-12-10 — Sprint 2: Residual Hardening & Boundary Vector Suite (`feat/sprint2-hardening`)
+
+- **Changes:**
+  - **Shared DB Locking (`core/taint_tracker.py`):** Unified `TaintTracker._lock` to `store._lock` when backed by `ArchonStore`, and wrapped `_load_or_create` and `_save` in `BEGIN IMMEDIATE` transactions under `self._store._lock` to match `WorkflowSessionManager`.
+  - **HTTP Exception Sanitization (`server.py`):** Replaced raw `exc` details with static client error messages while logging full exceptions via `_logger.warning(...)` in `simulate_policy`, `update_policy`, `list_local_ai_models`, `local_ai_chat`, and `openai_compatible_chat`.
+  - **Air-Gapped CI Determinism (`tests/test_mcp_session_persistence.py`):** Stubbed `server._execute_live_http` via `monkeypatch` in `test_7` and `test_9` for offline determinism.
+  - **Standalone Boundary Suite (`tests/test_archon_boundaries.py`):** Added 7 reproducible tests covering Christian Lamas Leigh's Vector 1, Vector 2A/2B/2C, Vector 3A/3B/3C, and Sprint 2 hardening (`Vector 4`).
+- **Validation Summary:**
+  - Internal regression suite: `50 passed, 0 failed, 0 skipped` (pending external Sprint 2 re-validation).
+
+---
+
 ## 2026-12-09 — Sprint 1: MCP Session Persistence & External Peer Validation (`feat/mcp-session-persistence`)
 
 - **Milestone Record:** [2026-12-09-mcp-session-persistence.md](milestones/2026-12-09-mcp-session-persistence.md)

@@ -68,7 +68,7 @@ class TaintTracker:
     def __init__(self, store: ArchonStore | None = None) -> None:
         self._store = store
         self._sessions: dict[tuple[str, str], SessionState] = {}
-        self._lock = RLock()
+        self._lock = store._lock if store is not None else RLock()
 
     def _load_or_create(self, tenant_id: str, session_id: str) -> SessionState:
         key = (tenant_id, session_id)
@@ -78,11 +78,13 @@ class TaintTracker:
             return self._sessions[key]
 
         with self._store._lock, self._store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM sessions WHERE tenant_id = ? AND session_id = ?",
                 (tenant_id, session_id),
             ).fetchone()
             if row is not None:
+                conn.rollback()
                 return SessionState(
                     tenant_id=row["tenant_id"],
                     session_id=row["session_id"],
@@ -131,7 +133,8 @@ class TaintTracker:
         if self._store is None:
             self._sessions[(state.tenant_id, state.session_id)] = state
             return
-        with self._store.connect() as conn:
+        with self._store._lock, self._store.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO sessions (

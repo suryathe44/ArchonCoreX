@@ -1375,7 +1375,8 @@ def create_app(
                     base_dir_override=base_dir_override,
                 )
             except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid policy YAML: {exc}") from exc
+                _logger.warning("Policy simulation YAML error: %s", exc)
+                raise HTTPException(status_code=400, detail="Invalid policy YAML.") from exc
         else:
             auth = _authenticate_and_audit(request)
             sim_engine = get_tenant_engine(auth.tenant_id)
@@ -1485,7 +1486,8 @@ def create_app(
             )
             parsed = engine.reload_from_yaml(body.policy_yaml, policy_version=next_version)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid policy YAML: {exc}") from exc
+            _logger.warning("Policy update YAML error: %s", exc)
+            raise HTTPException(status_code=400, detail="Invalid policy YAML.") from exc
 
         audit_logger.log_attempt(
             tenant_id=auth.tenant_id,
@@ -1888,9 +1890,15 @@ def create_app(
                 content={"base_url": cfg.base_url, "online": True, "models": models},
             )
         except Exception as exc:
+            _logger.warning("Local AI model discovery failed: %s", exc)
             return JSONResponse(
                 status_code=200,
-                content={"base_url": cfg.base_url, "online": False, "models": [], "error": str(exc)},
+                content={
+                    "base_url": cfg.base_url,
+                    "online": False,
+                    "models": [],
+                    "error": "local_ai_unreachable",
+                },
             )
 
     @app.post("/v1/local-ai/chat")
@@ -1911,9 +1919,11 @@ def create_app(
             )
             return JSONResponse(status_code=200, content=result)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _logger.warning("Local AI chat validation error: %s", exc)
+            raise HTTPException(status_code=400, detail="Invalid local AI chat request.") from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Local AI server error: {exc}") from exc
+            _logger.warning("Local AI chat upstream error: %s", exc)
+            raise HTTPException(status_code=502, detail="Local AI server error.") from exc
 
     @app.post("/v1/chat/completions")
     async def openai_compatible_chat(
@@ -1945,9 +1955,11 @@ def create_app(
                 execute_tool_fn=_execute_for_llm(auth),
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _logger.warning("OpenAI-compatible chat validation error: %s", exc)
+            raise HTTPException(status_code=400, detail="Invalid chat completion request.") from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Local AI upstream error: {exc}") from exc
+            _logger.warning("OpenAI-compatible chat upstream error: %s", exc)
+            raise HTTPException(status_code=502, detail="Local AI upstream error.") from exc
 
         return JSONResponse(
             status_code=200,

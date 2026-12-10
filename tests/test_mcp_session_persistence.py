@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from fastapi.testclient import TestClient
+import pytest
 
 from server import DEFAULT_POLICY_PATH, create_app
 
@@ -262,7 +263,16 @@ def test_6_session_expiry_and_cleanup(tmp_path: Path) -> None:
     assert gone.status_code == 404
 
 
-def test_7_workflow_recovery_after_restart(tmp_path: Path) -> None:
+def test_7_workflow_recovery_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "server._execute_live_http",
+        lambda method, url, arguments, injected_headers, **kwargs: {
+            "status_code": 200,
+            "body": "Air-gapped deterministic response",
+        },
+    )
     client1, db_path, _ = _create_test_app(tmp_path, db_name="restart_persist.db")
     tenants = _setup_tenants(client1)
     alpha_agent = {"X-API-Key": tenants["tenant_alpha"]["agent_key"]}
@@ -340,7 +350,16 @@ def test_8_concurrent_updates_preserve_step_count_and_integrity(tmp_path: Path) 
     assert sess.json()["session"]["step_count"] == 12
 
 
-def test_9_taint_provenance_survives_persistence_and_monotonic_biba(tmp_path: Path) -> None:
+def test_9_taint_provenance_survives_persistence_and_monotonic_biba(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "server._execute_live_http",
+        lambda method, url, arguments, injected_headers, **kwargs: {
+            "status_code": 200,
+            "body": "Air-gapped deterministic response",
+        },
+    )
     client1, _, _ = _create_test_app(tmp_path, db_name="taint_prov.db")
     tenants = _setup_tenants(client1)
     alpha_agent = {"X-API-Key": tenants["tenant_alpha"]["agent_key"]}
