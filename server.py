@@ -15,7 +15,9 @@ from urllib.parse import urljoin, urlparse
 import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
 
@@ -1150,6 +1152,25 @@ def create_app(
         lifespan=lifespan,
     )
 
+    cors_origins_env = os.environ.get("ARCHON_CORS_ORIGINS", "")
+    cors_origins = (
+        [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+        if cors_origins_env.strip()
+        else [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ]
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     app.state.store = store
     app.state.auth_manager = auth_manager
     app.state.policy_engine = default_engine
@@ -1987,6 +2008,10 @@ def create_app(
                 },
             },
         )
+
+    soc_dist_dir = BASE_DIR / "frontend" / "dist"
+    if ui_enabled and soc_dist_dir.is_dir():
+        app.mount("/soc", StaticFiles(directory=str(soc_dist_dir), html=True), name="soc-ui")
 
     return app
 
