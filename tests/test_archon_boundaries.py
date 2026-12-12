@@ -489,3 +489,44 @@ def test_vector_4_sanitized_http_errors_and_unified_taint_session_locking(
     assert sess["step_count"] == 8
     assert sess["status"] == "TAINTED"
     assert sess["trust_level"] == "LOW"
+
+
+def test_vector_4b_16thread_burst_closes_sqlite_handles_on_teardown(tmp_path: Path) -> None:
+    db_path = tmp_path / "burst_16_teardown.db"
+    store = ArchonStore(db_path)
+    store.ensure_tenant("default", name="Default")
+    tracker = TaintTracker(store=store)
+    mgr = WorkflowSessionManager(store)
+    barrier = threading.Barrier(16)
+
+    def _burst_worker(idx: int) -> tuple[bool, str]:
+        barrier.wait()
+        sess_id = "sess-burst-16"
+        ok, rule_id, _, _ = mgr.validate_and_touch(
+            tenant_id="default",
+            session_id=sess_id,
+            agent_id="a1",
+            role="agent",
+        )
+        tracker.mark_tainted(sess_id, f"src-{idx}", reason="burst", tenant_id="default")
+        mgr.record_step(
+            tenant_id="default",
+            session_id=sess_id,
+            tool_name="http_get",
+            decision="ALLOW",
+            rule_id="http_get.allow",
+            taint_propagated=True,
+            provenance_source=f"src-{idx}",
+        )
+        return ok, rule_id
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        outcomes = list(pool.map(_burst_worker, range(16)))
+
+    assert all(ok for ok, _ in outcomes)
+    # Deterministic handle closure: unlinking DB immediately after 16-thread burst must not raise WinError 32
+    db_path.unlink()
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}")
+        if sidecar.exists():
+            sidecar.unlink()

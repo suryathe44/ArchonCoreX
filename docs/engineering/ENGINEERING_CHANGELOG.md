@@ -4,6 +4,16 @@ Chronological engineering milestone log for **ArchonCoreX**. Earlier baseline en
 
 ---
 
+## 2026-12-12 — SQLite Handle Closure Fix & ArchonCoreX + Aegis Lease PoC
+
+- **Changes:**
+  - **Deterministic SQLite Handle Closure (`core/storage.py`):** Wrapped `ArchonStore.connect()` in `@contextlib.contextmanager` (`with conn: yield conn` inside `try ... finally: conn.close()`), resolving the `WinError 32` teardown leak caught during Christian Lamas Leigh's 16-thread stress probe.
+  - **16-Thread Teardown Regression (`tests/test_archon_boundaries.py`):** Added `test_vector_4b_16thread_burst_closes_sqlite_handles_on_teardown` using `threading.Barrier(16)` + immediate `db_path.unlink()`.
+  - **Aegis PoC Lease Contract (`core/aegis_lease.py`, `tests/test_aegis_lease_poc.py`):** Added `AegisDecisionEnvelope`, `AegisExecutionReceipt`, `compute_jcs_args_sha256`, and `AegisLeaseClient` (`POST /v1/leases/mint` + fail-closed taint check + `workflow_context` receipt attachment).
+  - **External Review Record:** Added [christian-lamas-leigh-2026-12-10-sprint2.md](external-reviews/christian-lamas-leigh-2026-12-10-sprint2.md) and updated [VALIDATION_REGISTER.md](VALIDATION_REGISTER.md).
+
+---
+
 ## 2026-12-10 — Sprint 2: Residual Hardening & Boundary Vector Suite (`feat/sprint2-hardening`)
 
 - **Changes:**
