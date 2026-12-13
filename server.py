@@ -16,7 +16,7 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -172,6 +172,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=32, le=32768)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
     approval_id: str | None = None
+    stream: bool = False
 
 
 def _build_pinned_url(parsed_url: Any, pinned_ip: str) -> str:
@@ -445,6 +446,14 @@ def _execute_sandboxed_tool(
             "command": cmd,
             "exit_code": 0,
             "stdout": output,
+        }
+
+    if tool_name == "system_control":
+        return {
+            "ok": True,
+            "authorized": True,
+            "action_name": str(arguments.get("action_name", "")),
+            "detail": str(arguments.get("detail", "")),
         }
 
     return {"ok": False, "error": f"Unsupported tool: {tool_name}"}
@@ -1946,6 +1955,25 @@ def create_app(
             _logger.warning("Local AI chat upstream error: %s", exc)
             raise HTTPException(status_code=502, detail="Local AI server error.") from exc
 
+    @app.get("/v1/models")
+    async def list_openai_models(request: Request) -> JSONResponse:
+        auth = _authenticate_and_audit(request)
+        cfg = get_tenant_llm_config(auth.tenant_id)
+        try:
+            models = local_llm_adapter.list_models(cfg)
+        except Exception:
+            models = [cfg.model] if cfg.model else ["qwen3-4b:latest"]
+        return JSONResponse(
+            status_code=200,
+            content={
+                "object": "list",
+                "data": [
+                    {"id": m, "object": "model", "owned_by": "archoncorex"}
+                    for m in models
+                ],
+            },
+        )
+
     @app.post("/v1/chat/completions")
     async def openai_compatible_chat(
         request: Request,
@@ -1982,10 +2010,38 @@ def create_app(
             _logger.warning("OpenAI-compatible chat upstream error: %s", exc)
             raise HTTPException(status_code=502, detail="Local AI upstream error.") from exc
 
+        cmpl_id = f"chatcmpl-archon-{uuid.uuid4().hex[:12]}"
+        if body.stream:
+            def _sse_stream():
+                chunk_role = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": turn["model"],
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }
+                chunk_text = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": turn["model"],
+                    "choices": [{"index": 0, "delta": {"content": turn["assistant_reply"]}, "finish_reason": None}],
+                }
+                chunk_done = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": turn["model"],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(chunk_role)}\n\n"
+                yield f"data: {json.dumps(chunk_text)}\n\n"
+                yield f"data: {json.dumps(chunk_done)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(_sse_stream(), media_type="text/event-stream")
+
         return JSONResponse(
             status_code=200,
             content={
-                "id": f"chatcmpl-archon-{uuid.uuid4().hex[:12]}",
+                "id": cmpl_id,
                 "object": "chat.completion",
                 "model": turn["model"],
                 "choices": [

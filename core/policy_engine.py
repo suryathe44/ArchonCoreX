@@ -150,6 +150,31 @@ class RunShellPolicy(BaseModel):
     )
 
 
+class SystemControlPolicy(BaseModel):
+    """Constraints for Bionic/DemonAI local ``system_control`` actions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    action: Decision = Decision.ALLOW
+    allowed_actions: list[str] = Field(
+        default_factory=lambda: [
+            "system_status",
+            "active_window",
+            "list_processes",
+            "battery_status",
+            "open_notepad",
+            "open_calculator",
+            "open_explorer",
+            "volume_up",
+            "volume_down",
+            "volume_mute",
+            "media_play_pause",
+        ]
+    )
+    approval_required_actions: list[str] = Field(default_factory=lambda: ["screenshot_clipboard"])
+
+
 class ToolsConfig(BaseModel):
     """Supported tool policy blocks."""
 
@@ -160,6 +185,7 @@ class ToolsConfig(BaseModel):
     http_post: HttpPolicy = Field(default_factory=HttpPolicy)
     send_email: SendEmailPolicy = Field(default_factory=SendEmailPolicy)
     run_shell: RunShellPolicy = Field(default_factory=RunShellPolicy)
+    system_control: SystemControlPolicy = Field(default_factory=SystemControlPolicy)
 
 
 class SecurityPolicy(BaseModel):
@@ -213,12 +239,19 @@ class RunShellArgs(BaseModel):
     command: str
 
 
+class SystemControlArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action_name: str
+    detail: str = ""
+
+
 _TOOL_ARG_SCHEMAS: dict[str, type[BaseModel]] = {
     "read_file": ReadFileArgs,
     "http_get": HttpGetArgs,
     "http_post": HttpPostArgs,
     "send_email": SendEmailArgs,
     "run_shell": RunShellArgs,
+    "system_control": SystemControlArgs,
 }
 
 
@@ -627,7 +660,7 @@ class PolicyEngine:
             return _finish(ev)
         checks.append(DecisionCheckStep(stage="rate_limit", passed=True, outcome="PASS", rule_id="rate_limit.ok", detail="Session within rate limit."))
 
-        known_tools = {"read_file", "http_get", "http_post", "send_email", "run_shell"}
+        known_tools = {"read_file", "http_get", "http_post", "send_email", "run_shell", "system_control"}
         if tool_name not in known_tools:
             ev = self._make_eval(
                 decision=self.policy.default_action,
@@ -668,6 +701,8 @@ class PolicyEngine:
             )
         elif tool_name == "send_email":
             eval_result = self._validate_send_email(args, taint_status, agent_id)
+        elif tool_name == "system_control":
+            eval_result = self._validate_system_control(args, taint_status, agent_id)
         else:
             eval_result = self._validate_run_shell(args, taint_status, agent_id)
 
@@ -1226,6 +1261,52 @@ class PolicyEngine:
             decision=decision,
             reason=f"Read-only command '{executable}' is permitted by allowlist.",
             rule_id="run_shell.allowed",
+            taint_status=taint_status,
+            agent_id=agent_id,
+        )
+
+    def _validate_system_control(
+        self, args: dict[str, Any], taint_status: str, agent_id: str
+    ) -> PolicyEvaluation:
+        cfg = self.policy.tools.system_control
+        if not cfg.enabled:
+            return self._make_eval(
+                decision=Decision.DENY,
+                reason="Tool 'system_control' is disabled by policy.",
+                rule_id="system_control.disabled",
+                taint_status=taint_status,
+                agent_id=agent_id,
+            )
+        action_name = args.get("action_name")
+        if not isinstance(action_name, str) or not action_name.strip():
+            return self._make_eval(
+                decision=Decision.DENY,
+                reason="Missing or invalid 'action_name' argument for system_control.",
+                rule_id="system_control.invalid_args",
+                taint_status=taint_status,
+                agent_id=agent_id,
+            )
+        clean_action = action_name.strip()
+        if clean_action in cfg.approval_required_actions:
+            return self._make_eval(
+                decision=Decision.REQUIRE_APPROVAL,
+                reason=f"System action '{clean_action}' requires human approval.",
+                rule_id="system_control.approval_required",
+                taint_status=taint_status,
+                agent_id=agent_id,
+            )
+        if clean_action not in cfg.allowed_actions:
+            return self._make_eval(
+                decision=Decision.DENY,
+                reason=f"System action '{clean_action}' is not in the allowlist.",
+                rule_id="system_control.action_not_allowed",
+                taint_status=taint_status,
+                agent_id=agent_id,
+            )
+        return self._make_eval(
+            decision=cfg.action,
+            reason=f"System action '{clean_action}' is permitted by policy.",
+            rule_id="system_control.allowed",
             taint_status=taint_status,
             agent_id=agent_id,
         )

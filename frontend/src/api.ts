@@ -149,6 +149,17 @@ export class ArchonLiveClient {
     return this.request<{ base_url: string; online: boolean; models: string[]; error?: string }>('/v1/local-ai/models');
   }
 
+  getLocalAiConfig() {
+    return this.request<{ config: { base_url: string; model?: string; temperature?: number } }>('/v1/local-ai/config');
+  }
+
+  updateLocalAiConfig(payload: { base_url: string; model?: string | null; temperature?: number }) {
+    return this.request<{ config: Record<string, unknown> }>('/v1/local-ai/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
   localAiChat(payload: { session_id: string; prompt: string; model?: string }) {
     return this.request<{
       assistant_reply: string;

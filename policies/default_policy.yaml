@@ -119,3 +119,21 @@ tools:
       - "\n"
       - "\r"
       - "&"
+
+  system_control:
+    enabled: true
+    action: "ALLOW"
+    allowed_actions:
+      - "system_status"
+      - "active_window"
+      - "list_processes"
+      - "battery_status"
+      - "open_notepad"
+      - "open_calculator"
+      - "open_explorer"
+      - "volume_up"
+      - "volume_down"
+      - "volume_mute"
+      - "media_play_pause"
+    approval_required_actions:
+      - "screenshot_clipboard"
