@@ -17,6 +17,40 @@ from pydantic import BaseModel, Field
 from core.session_manager import WorkflowSessionManager
 
 
+import base64
+import hmac
+import time
+import uuid
+from enum import IntEnum
+
+
+class IntegrityLevel(IntEnum):
+    """Monotonic Biba integrity levels matching Aegis Action Firewall v0.3.0."""
+
+    HIGH = 0
+    LOW = 1
+    QUARANTINED = 2
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Encode obj as strict RFC 8785-style canonical JSON UTF-8 bytes without NaN/Infinity."""
+    return json.dumps(
+        obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def compute_request_digest(tool_name: str, arguments: Any) -> str:
+    """Compute lowercase SHA-256 hex digest over {"tool_name": tool_name, "arguments": arguments}."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise ValueError("tool_name must be a non-empty string")
+    payload = {"tool_name": tool_name.strip(), "arguments": arguments}
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
 def compute_jcs_args_sha256(arguments: dict[str, Any]) -> str:
     """Compute canonical JSON SHA-256 digest rejecting NaN/Infinity/non-JSON types."""
     canonical = json.dumps(
@@ -49,9 +83,140 @@ class AegisExecutionReceipt(BaseModel):
 
     lease_id: str = Field(..., min_length=1)
     args_sha256: str = Field(..., min_length=64, max_length=64)
-    outcome: Literal["EXECUTED", "DENIED", "EXPIRED"]
+    outcome: Literal["EXECUTED", "DENIED", "EXPIRED", "OUTCOME_UNKNOWN"]
     timestamp: str = Field(..., min_length=1)
     aegis_signature: str | None = None
+    attempt_id: str | None = None
+    request_digest: str | None = None
+
+
+class ProvenanceHopEnvelope(BaseModel):
+    """Signed provenance envelope compatible with Aegis `ProvenanceEnvelope` and `X-Aegis-Provenance`."""
+
+    tenant_id: str = Field(..., min_length=1)
+    origin_node_id: str = Field(..., min_length=1)
+    target_node_id: str = Field(..., min_length=1)
+    origin_integrity: IntegrityLevel
+    origin_epoch: int = Field(..., ge=1)
+    request_digest: str = Field(..., min_length=64, max_length=64)
+    nonce: str = Field(..., min_length=1)
+    issued_at_ts: float
+    signature_hex: str = Field(..., min_length=64, max_length=64)
+
+    @classmethod
+    def create_signed(
+        cls,
+        hmac_secret: bytes,
+        *,
+        tenant_id: str,
+        origin_node_id: str,
+        target_node_id: str,
+        origin_integrity: IntegrityLevel | str,
+        origin_epoch: int,
+        tool_name: str,
+        raw_arguments: Any,
+        nonce: str | None = None,
+        issued_at_ts: float | None = None,
+    ) -> "ProvenanceHopEnvelope":
+        if not isinstance(hmac_secret, (bytes, bytearray)) or len(hmac_secret) < 32:
+            raise ValueError("hmac_secret must be at least 32 bytes")
+        if isinstance(origin_integrity, str):
+            norm = origin_integrity.strip().upper()
+            integrity = IntegrityLevel.HIGH if norm in {"HIGH", "CLEAN"} else (
+                IntegrityLevel.QUARANTINED if norm == "QUARANTINED" else IntegrityLevel.LOW
+            )
+        else:
+            integrity = IntegrityLevel(origin_integrity)
+
+        ts = float(time.time() if issued_at_ts is None else issued_at_ts)
+        hop_nonce = nonce or uuid.uuid4().hex
+        req_digest = compute_request_digest(tool_name, raw_arguments)
+        signed_bytes = canonical_json_bytes(
+            {
+                "tenant_id": tenant_id,
+                "origin_node_id": origin_node_id,
+                "target_node_id": target_node_id,
+                "origin_integrity": int(integrity),
+                "origin_epoch": int(origin_epoch),
+                "request_digest": req_digest,
+                "nonce": hop_nonce,
+                "issued_at_ts": ts,
+            }
+        )
+        sig = hmac.new(bytes(hmac_secret), signed_bytes, hashlib.sha256).hexdigest()
+        return cls(
+            tenant_id=tenant_id,
+            origin_node_id=origin_node_id,
+            target_node_id=target_node_id,
+            origin_integrity=integrity,
+            origin_epoch=int(origin_epoch),
+            request_digest=req_digest,
+            nonce=hop_nonce,
+            issued_at_ts=ts,
+            signature_hex=sig,
+        )
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant_id,
+            "origin_node_id": self.origin_node_id,
+            "target_node_id": self.target_node_id,
+            "origin_integrity": int(self.origin_integrity),
+            "origin_epoch": self.origin_epoch,
+            "request_digest": self.request_digest,
+            "nonce": self.nonce,
+            "issued_at_ts": self.issued_at_ts,
+            "signature_hex": self.signature_hex,
+        }
+
+    def to_header_value(self) -> str:
+        raw = canonical_json_bytes(self.to_wire_dict())
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    def to_headers(self) -> dict[str, str]:
+        return {"X-Aegis-Provenance": self.to_header_value()}
+
+
+def dispatch_with_receipt(
+    *,
+    lease_id: str,
+    tool_name: str,
+    raw_arguments: Any,
+    executor: Any,
+    attempt_id: str | None = None,
+    timestamp: str | None = None,
+) -> tuple[Any | None, AegisExecutionReceipt]:
+    """Execute upstream tool call and bind attempt_id + pre-redaction request_digest on commit.
+
+    If the upstream transport drops or times out (TimeoutError / ConnectionError / OSError),
+    the receipt is recorded fail-safe as OUTCOME_UNKNOWN so callers never fabricate EXECUTED.
+    """
+    att_id = attempt_id or f"att_{uuid.uuid4().hex[:12]}"
+    req_digest = compute_request_digest(tool_name, raw_arguments)
+    args_sha = compute_jcs_args_sha256(
+        raw_arguments if isinstance(raw_arguments, dict) else {"value": raw_arguments}
+    )
+    ts = timestamp or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    try:
+        result = executor()
+        return result, AegisExecutionReceipt(
+            lease_id=lease_id,
+            args_sha256=args_sha,
+            outcome="EXECUTED",
+            timestamp=ts,
+            attempt_id=att_id,
+            request_digest=req_digest,
+        )
+    except (TimeoutError, ConnectionError, OSError):
+        return None, AegisExecutionReceipt(
+            lease_id=lease_id,
+            args_sha256=args_sha,
+            outcome="OUTCOME_UNKNOWN",
+            timestamp=ts,
+            attempt_id=att_id,
+            request_digest=req_digest,
+        )
 
 
 class AegisLeaseClient:
@@ -119,6 +284,35 @@ class AegisLeaseClient:
             return resp.json()
 
     @staticmethod
+    def build_provenance_headers(
+        hmac_secret: bytes,
+        *,
+        tenant_id: str,
+        origin_node_id: str,
+        target_node_id: str,
+        origin_integrity: IntegrityLevel | str,
+        origin_epoch: int,
+        tool_name: str,
+        raw_arguments: Any,
+        nonce: str | None = None,
+        issued_at_ts: float | None = None,
+    ) -> dict[str, str]:
+        """Build signed X-Aegis-Provenance HTTP headers for service-edge verification."""
+        env = ProvenanceHopEnvelope.create_signed(
+            hmac_secret,
+            tenant_id=tenant_id,
+            origin_node_id=origin_node_id,
+            target_node_id=target_node_id,
+            origin_integrity=origin_integrity,
+            origin_epoch=origin_epoch,
+            tool_name=tool_name,
+            raw_arguments=raw_arguments,
+            nonce=nonce,
+            issued_at_ts=issued_at_ts,
+        )
+        return env.to_headers()
+
+    @staticmethod
     def attach_receipt(
         session_manager: WorkflowSessionManager,
         *,
@@ -128,6 +322,15 @@ class AegisLeaseClient:
         receipt: AegisExecutionReceipt,
     ) -> dict[str, Any] | None:
         """Attach an Aegis execution receipt to ArchonCoreX workflow_context."""
+        summary: dict[str, Any] = {
+            "aegis_lease_id": receipt.lease_id,
+            "aegis_args_sha256": receipt.args_sha256,
+            "aegis_outcome": receipt.outcome,
+        }
+        if receipt.attempt_id is not None:
+            summary["aegis_attempt_id"] = receipt.attempt_id
+        if receipt.request_digest is not None:
+            summary["aegis_request_digest"] = receipt.request_digest
         return session_manager.record_step(
             tenant_id=tenant_id,
             session_id=session_id,
@@ -135,9 +338,5 @@ class AegisLeaseClient:
             decision="ALLOW" if receipt.outcome == "EXECUTED" else "DENY",
             rule_id=f"aegis.lease.{receipt.outcome.lower()}",
             taint_propagated=False,
-            sanitized_summary={
-                "aegis_lease_id": receipt.lease_id,
-                "aegis_args_sha256": receipt.args_sha256,
-                "aegis_outcome": receipt.outcome,
-            },
+            sanitized_summary=summary,
         )
