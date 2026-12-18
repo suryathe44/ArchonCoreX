@@ -660,6 +660,38 @@ def create_app(
                 Decision.DENY.value,
             )
 
+        auth_ok, auth_reason = AuthManager.authorize_action(auth, tool_name=req.tool_name)
+        if not auth_ok:
+            audit_logger.log_attempt(
+                tenant_id=auth.tenant_id,
+                event_type="SCOPE_DENIED",
+                session_id=req.session_id,
+                agent_id=auth.agent_id or auth.key_id,
+                tool_name=req.tool_name,
+                sanitized_args={},
+                taint_status="N/A",
+                decision=Decision.DENY.value,
+                reason=auth_reason,
+                execution_status="BLOCKED_BEFORE_EXECUTION",
+                correlation_id=correlation_id,
+            )
+            return _done(
+                JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "ScopeDenied",
+                        "correlation_id": correlation_id,
+                        "decision": Decision.DENY.value,
+                        "rule_id": "auth.scope_denied",
+                        "session_id": req.session_id,
+                        "tool_name": req.tool_name,
+                        "reason": auth_reason,
+                    },
+                ),
+                None,
+                Decision.DENY.value,
+            )
+
         engine = get_tenant_engine(auth.tenant_id)
         pol_t0 = time.perf_counter()
         evaluation, trace = engine.evaluate_with_trace(
@@ -1853,6 +1885,57 @@ def create_app(
             execution_status="REVOKED",
         )
         return JSONResponse(status_code=200, content={"revoked": True, "key_id": key_id})
+
+    @app.post("/v1/tokens/issue")
+    async def issue_agent_token(request: Request, body: dict[str, Any]) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        agent_id = str(body.get("agent_id", "")).strip()
+        role = str(body.get("role", "agent")).strip()
+        scopes = [str(s) for s in body.get("scopes", [])]
+        abac_attrs = dict(body.get("abac_attrs", {}))
+        ttl_seconds = int(body.get("ttl_seconds", 300))
+        try:
+            issued = auth_manager.issue_agent_token(
+                tenant_id=auth.tenant_id,
+                agent_id=agent_id,
+                role=role,
+                scopes=scopes,
+                abac_attrs=abac_attrs,
+                ttl_seconds=ttl_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        audit_logger.log_attempt(
+            tenant_id=auth.tenant_id,
+            event_type="AGENT_TOKEN_ISSUED",
+            session_id="admin",
+            agent_id=agent_id,
+            tool_name="auth",
+            sanitized_args={"token_id": issued["token_id"], "scopes": scopes, "ttl_seconds": ttl_seconds},
+            taint_status="N/A",
+            decision=Decision.ALLOW.value,
+            reason=f"Issued short-lived Ed25519 token for '{agent_id}'",
+            execution_status="ISSUED",
+        )
+        return JSONResponse(status_code=201, content={"token_record": issued})
+
+    @app.post("/v1/tokens/{token_id}/revoke")
+    async def revoke_agent_token(request: Request, token_id: str) -> JSONResponse:
+        auth = _authenticate_and_audit(request, required_role="admin")
+        auth_manager.revoke_token(token_id)
+        audit_logger.log_attempt(
+            tenant_id=auth.tenant_id,
+            event_type="AGENT_TOKEN_REVOKED",
+            session_id="admin",
+            agent_id=auth.key_id,
+            tool_name="auth",
+            sanitized_args={"revoked_token_id": token_id},
+            taint_status="N/A",
+            decision=Decision.ALLOW.value,
+            reason=f"Capability token '{token_id}' revoked by admin",
+            execution_status="REVOKED",
+        )
+        return JSONResponse(status_code=200, content={"revoked": True, "token_id": token_id})
 
     def _execute_for_llm(
         auth: AuthContext,

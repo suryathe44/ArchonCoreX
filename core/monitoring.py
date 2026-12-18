@@ -160,3 +160,64 @@ class AgentMonitor:
             "first_seen": agg["first_seen"] if agg else None,
             "last_seen": agg["last_seen"] if agg else None,
         }
+
+    def get_tenant_security_posture(
+        self,
+        tenant_id: str,
+        *,
+        audit_logger: Any | None = None,
+        auth_failure_threshold: int = 5,
+        window_minutes: int = 15,
+    ) -> dict[str, Any]:
+        """Return unified tenant-level SOC posture: auth failures, taint, quarantine, and audit status."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=window_minutes)).isoformat()
+        with self.store._lock, self.store.connect() as conn:
+            auth_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM audit_logs
+                WHERE tenant_id = ? AND event_type = 'AUTH_FAILURE' AND timestamp >= ?
+                """,
+                (tenant_id, cutoff),
+            ).fetchone()
+            sess_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'TAINTED' THEN 1 ELSE 0 END) AS tainted_sessions,
+                    SUM(CASE WHEN revoked = 1 THEN 1 ELSE 0 END) AS revoked_sessions
+                FROM sessions
+                WHERE tenant_id = ?
+                """,
+                (tenant_id,),
+            ).fetchone()
+
+        auth_failures = int(auth_row["cnt"] or 0) if auth_row else 0
+        tainted_sessions = int(sess_row["tainted_sessions"] or 0) if sess_row else 0
+        revoked_sessions = int(sess_row["revoked_sessions"] or 0) if sess_row else 0
+        agents = self.get_tenant_agent_activity(tenant_id)
+        suspicious_agents = [a["agent_id"] for a in agents if a["suspicious"]]
+        auth_burst = auth_failures >= auth_failure_threshold
+
+        audit_valid: bool | None = None
+        if audit_logger is not None:
+            audit_valid = bool(audit_logger.verify_chain(tenant_id=tenant_id).get("valid"))
+
+        if audit_valid is False:
+            severity = "CRITICAL"
+        elif auth_burst or len(suspicious_agents) >= 2:
+            severity = "HIGH"
+        elif suspicious_agents or tainted_sessions > 0:
+            severity = "MEDIUM"
+        else:
+            severity = "LOW"
+
+        return {
+            "tenant_id": tenant_id,
+            "severity": severity,
+            "auth_failures_recent": auth_failures,
+            "auth_burst_alert": auth_burst,
+            "tainted_sessions": tainted_sessions,
+            "revoked_sessions": revoked_sessions,
+            "suspicious_agents": suspicious_agents,
+            "audit_chain_valid": audit_valid,
+        }

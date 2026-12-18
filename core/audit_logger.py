@@ -411,3 +411,55 @@ class AuditLogger:
             "require_approval": int(row["require_approval"]),
             "shadow_alerts": int(row["shadow_alerts"]),
         }
+
+    def sign_checkpoint(
+        self,
+        signing_keyring: Any,
+        *,
+        tenant_id: str = "default",
+    ) -> dict[str, Any]:
+        """Verify the hash chain and sign an Ed25519 tamper-evident checkpoint."""
+        chain_status = self.verify_chain(tenant_id=tenant_id)
+        if not chain_status.get("valid"):
+            raise ValueError(f"Cannot sign broken audit chain: {chain_status.get('reason')}")
+        with self.store._lock, self.store.connect() as conn:
+            row = conn.execute(
+                "SELECT id, record_hash, timestamp FROM audit_logs WHERE tenant_id = ? ORDER BY id DESC LIMIT 1",
+                (tenant_id,),
+            ).fetchone()
+        checkpoint_claims = {
+            "tenant_id": tenant_id,
+            "checked_records": int(chain_status.get("checked_records", 0)),
+            "head_id": int(row["id"]) if row else 0,
+            "head_hash": str(row["record_hash"]) if row else _GENESIS_HASH,
+            "timestamp": utc_now_iso(),
+        }
+        sig_bundle = signing_keyring.sign_canonical(checkpoint_claims)
+        return {"checkpoint": checkpoint_claims, "signature_bundle": sig_bundle}
+
+    def verify_checkpoint(
+        self,
+        checkpoint_doc: dict[str, Any],
+        signing_keyring: Any,
+    ) -> dict[str, Any]:
+        """Verify Ed25519 checkpoint signature AND current SQLite hash chain consistency."""
+        claims = checkpoint_doc.get("checkpoint")
+        sig_bundle = checkpoint_doc.get("signature_bundle")
+        if not isinstance(claims, dict) or not isinstance(sig_bundle, dict):
+            return {"valid": False, "reason": "Malformed checkpoint document."}
+        if not signing_keyring.verify_canonical(claims, sig_bundle):
+            return {"valid": False, "reason": "Invalid or revoked Ed25519 checkpoint signature."}
+        tenant_id = str(claims.get("tenant_id", "default"))
+        chain_status = self.verify_chain(tenant_id=tenant_id)
+        if not chain_status.get("valid"):
+            return {"valid": False, "reason": f"Chain verification failed: {chain_status.get('reason')}"}
+        head_id = int(claims.get("head_id", 0))
+        if head_id > 0:
+            with self.store._lock, self.store.connect() as conn:
+                row = conn.execute(
+                    "SELECT record_hash FROM audit_logs WHERE tenant_id = ? AND id = ?",
+                    (tenant_id, head_id),
+                ).fetchone()
+            if row is None or str(row["record_hash"]) != str(claims.get("head_hash")):
+                return {"valid": False, "reason": "Checkpoint head_hash does not match stored audit record."}
+        return {"valid": True, "tenant_id": tenant_id, "head_id": head_id}
