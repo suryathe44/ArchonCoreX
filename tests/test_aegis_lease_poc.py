@@ -12,6 +12,7 @@ from core.aegis_lease import (
     AegisExecutionReceipt,
     AegisLeaseClient,
     compute_jcs_args_sha256,
+    sign_receipt,
 )
 from core.session_manager import WorkflowSessionManager
 from core.storage import ArchonStore
@@ -74,11 +75,15 @@ def test_aegis_poc_envelope_mint_and_receipt_attachment(tmp_path: Path) -> None:
     mgr = WorkflowSessionManager(store)
     mgr.validate_and_touch(tenant_id="default", session_id="sess-aegis-1", agent_id="agent-1", role="agent")
 
+    receipt_hmac = b"archon-aegis-poc-receipt-hmac-secret-32b"
     receipt = AegisExecutionReceipt(
         lease_id="lease-ed25519-001",
         args_sha256=env.args_sha256,
         outcome="EXECUTED",
         timestamp="2026-12-12T04:10:00Z",
+    )
+    receipt = receipt.model_copy(
+        update={"aegis_signature": sign_receipt(receipt_hmac, receipt)}
     )
     updated = client.attach_receipt(
         mgr,
@@ -86,6 +91,8 @@ def test_aegis_poc_envelope_mint_and_receipt_attachment(tmp_path: Path) -> None:
         session_id="sess-aegis-1",
         tool_name="http_post",
         receipt=receipt,
+        hmac_secret=receipt_hmac,
+        sent_envelope=env,
     )
     assert updated is not None
     assert updated["workflow_context"]["steps"][-1]["aegis_lease_id"] == "lease-ed25519-001"
@@ -133,6 +140,7 @@ def test_aegis_v030_digest_parity_and_receipt_dispatch(tmp_path):
         raw_arguments=raw_args_a,
         attempt_id="att-ok-01",
         executor=lambda: {"sent": True},
+        hmac_secret=secret,
     )
     assert res_ok == {"sent": True}
     assert receipt_ok.outcome == "EXECUTED"
@@ -146,6 +154,7 @@ def test_aegis_v030_digest_parity_and_receipt_dispatch(tmp_path):
         raw_arguments=raw_args_a,
         attempt_id="att-drop-01",
         executor=lambda: (_ for _ in ()).throw(TimeoutError("upstream timeout")),
+        hmac_secret=secret,
     )
     assert res_drop is None
     assert receipt_drop.outcome == "OUTCOME_UNKNOWN"
@@ -168,6 +177,8 @@ def test_aegis_v030_digest_parity_and_receipt_dispatch(tmp_path):
         session_id="sess-receipts",
         tool_name="send_email",
         receipt=receipt_ok,
+        hmac_secret=secret,
+        expected_request_digest=digest_a,
     )
     after_drop = AegisLeaseClient.attach_receipt(
         mgr,
@@ -175,6 +186,8 @@ def test_aegis_v030_digest_parity_and_receipt_dispatch(tmp_path):
         session_id="sess-receipts",
         tool_name="send_email",
         receipt=receipt_drop,
+        hmac_secret=secret,
+        expected_request_digest=digest_a,
     )
     steps = after_drop["workflow_context"]["steps"]
     assert steps[0]["aegis_attempt_id"] == "att-ok-01"
