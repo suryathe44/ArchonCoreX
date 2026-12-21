@@ -147,6 +147,8 @@ class AuthManager:
         """Revoke a short-lived agent capability token by its token_id (jti)."""
         with self._revoked_lock:
             self._revoked_tokens.add(token_id)
+        if hasattr(self.store, "revoke_token_id"):
+            self.store.revoke_token_id(token_id)
 
     def verify_agent_token(self, raw_token: str) -> AuthContext:
         """Verify Ed25519 signature, expiration, and revocation before trusting claims."""
@@ -173,8 +175,10 @@ class AuthManager:
 
         jti = str(claims.get("jti", ""))
         with self._revoked_lock:
-            if not jti or jti in self._revoked_tokens:
-                raise HTTPException(status_code=401, detail="Capability token has been revoked.")
+            revoked_mem = not jti or jti in self._revoked_tokens
+        revoked_db = bool(jti and hasattr(self.store, "is_token_revoked") and self.store.is_token_revoked(jti))
+        if revoked_mem or revoked_db:
+            raise HTTPException(status_code=401, detail="Capability token has been revoked.")
 
         if _is_expired(claims.get("exp")):
             raise HTTPException(status_code=401, detail="Capability token has expired.")

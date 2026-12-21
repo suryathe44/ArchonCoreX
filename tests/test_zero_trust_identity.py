@@ -120,3 +120,36 @@ def test_abac_clearance_and_strict_auth_env(tmp_path, monkeypatch):
     ok, reason = AuthManager.authorize_action(ctx_low, tool_name="read_file", required_clearance="SECRET")
     assert ok is False
     assert "ABAC clearance" in reason
+
+
+def test_persistent_token_revocation_and_production_env_fail_closed(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    db_path = tmp_path / "zt_persist_rev.db"
+    shared_key = Ed25519PrivateKey.generate()
+    store1 = ArchonStore(db_path)
+    store1.ensure_tenant("tenant-p", name="P")
+    mgr1 = AuthManager(store1, require_auth=True, signing_private_key=shared_key)
+    issued = mgr1.issue_agent_token(tenant_id="tenant-p", agent_id="agent-p", ttl_seconds=300)
+    mgr1.revoke_token(issued["token_id"])
+
+    # Simulate process restart with a fresh AuthManager using the same SQLite DB & signing key
+    store2 = ArchonStore(db_path)
+    mgr2 = AuthManager(store2, require_auth=True, signing_private_key=shared_key)
+    from fastapi import HTTPException
+    import pytest
+
+    with pytest.raises(HTTPException) as exc_info:
+        mgr2.verify_agent_token(issued["token"])
+    assert exc_info.value.status_code == 401
+
+    # ARCHON_ENV=production forces auth_required=True even when require_auth is omitted
+    monkeypatch.setenv("ARCHON_ENV", "production")
+    monkeypatch.setenv("ARCHON_MASTER_KEY", "prod-master-key-at-least-32-bytes!!")
+    app = create_app(db_path=tmp_path / "prod_env.db")
+    client = TestClient(app)
+    res = client.post(
+        "/v1/tool/execute",
+        json={"session_id": "s1", "tool_name": "read_file", "arguments": {"path": "README.md"}},
+    )
+    assert res.status_code == 401

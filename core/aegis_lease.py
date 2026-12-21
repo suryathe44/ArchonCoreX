@@ -75,7 +75,6 @@ class AegisDecisionEnvelope(BaseModel):
     approval_id: str | None = None
     approval_consumed_at: str | None = None
     ttl_seconds: int = Field(default=15, ge=1, le=300)
-    policy_override: bool = False
 
 
 class AegisExecutionReceipt(BaseModel):
@@ -247,7 +246,6 @@ class AegisLeaseClient:
         approval_id: str | None = None,
         approval_consumed_at: str | None = None,
         ttl_seconds: int = 15,
-        policy_override: bool = False,
     ) -> AegisDecisionEnvelope:
         is_tainted = taint_status.upper() == "TAINTED"
         return AegisDecisionEnvelope(
@@ -261,14 +259,13 @@ class AegisLeaseClient:
             approval_id=approval_id,
             approval_consumed_at=approval_consumed_at,
             ttl_seconds=ttl_seconds,
-            policy_override=policy_override,
         )
 
     def mint_lease(self, envelope: AegisDecisionEnvelope) -> dict[str, Any]:
         """Request a single-use execution lease from Aegis POST /v1/leases/mint."""
-        if envelope.taint_watermark == "TAINTED" and not envelope.policy_override:
+        if envelope.taint_watermark == "TAINTED":
             raise PermissionError(
-                "Fail-closed: cannot mint Aegis execution lease for TAINTED session without explicit policy_override."
+                "Fail-closed: cannot mint Aegis execution lease for TAINTED session."
             )
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.bearer_token:
@@ -277,6 +274,7 @@ class AegisLeaseClient:
         with httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout_seconds,
+            follow_redirects=False,
             transport=self.transport,
         ) as client:
             resp = client.post("/v1/leases/mint", json=envelope.model_dump(), headers=headers)
@@ -320,8 +318,31 @@ class AegisLeaseClient:
         session_id: str,
         tool_name: str,
         receipt: AegisExecutionReceipt,
+        expected_args_sha256: str | None = None,
+        hmac_secret: bytes | None = None,
     ) -> dict[str, Any] | None:
-        """Attach an Aegis execution receipt to ArchonCoreX workflow_context."""
+        """Verify receipt bindings (when provided) and attach to ArchonCoreX workflow_context."""
+        if expected_args_sha256 is not None and not hmac.compare_digest(
+            receipt.args_sha256, expected_args_sha256
+        ):
+            raise ValueError("Receipt args_sha256 mismatch against expected payload digest.")
+        if hmac_secret is not None:
+            if not receipt.aegis_signature:
+                raise PermissionError("Missing Aegis receipt signature.")
+            expected_sig = hmac.new(
+                bytes(hmac_secret),
+                canonical_json_bytes(
+                    {
+                        "lease_id": receipt.lease_id,
+                        "args_sha256": receipt.args_sha256,
+                        "outcome": receipt.outcome,
+                        "timestamp": receipt.timestamp,
+                    }
+                ),
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(receipt.aegis_signature.lower(), expected_sig):
+                raise PermissionError("Invalid Aegis receipt signature.")
         summary: dict[str, Any] = {
             "aegis_lease_id": receipt.lease_id,
             "aegis_args_sha256": receipt.args_sha256,

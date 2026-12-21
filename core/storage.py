@@ -211,6 +211,11 @@ class ArchonStore:
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    token_id TEXT PRIMARY KEY,
+                    revoked_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -403,6 +408,23 @@ class ArchonStore:
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def revoke_token_id(self, token_id: str) -> None:
+        now = utc_now_iso()
+        with self._lock, self.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens (token_id, revoked_at) VALUES (?, ?)",
+                (token_id, now),
+            )
+            conn.commit()
+
+    def is_token_revoked(self, token_id: str) -> bool:
+        with self._lock, self.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM revoked_tokens WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+            return row is not None
 
     def get_tenant_policy_record(self, tenant_id: str) -> dict[str, Any] | None:
         with self._lock, self.connect() as conn:

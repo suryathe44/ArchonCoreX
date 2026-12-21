@@ -11,14 +11,17 @@ from __future__ import annotations
 import base64
 from copy import deepcopy
 import hashlib
+import json
 import logging
 import os
+import secrets as _secrets
 from typing import Any
 from urllib.parse import urlparse
 import uuid
 
 from cryptography.fernet import Fernet, MultiFernet
 
+from core.crypto import EncryptionKeyring
 from core.dlp import DlpScanner
 from core.storage import ArchonStore, utc_now_iso
 
@@ -72,13 +75,14 @@ class CredentialVault:
 
         if not resolved_master:
             _logger.warning(
-                "ARCHON_MASTER_KEY not set; using ephemeral in-memory dev key. "
+                "ARCHON_MASTER_KEY not set; generating random ephemeral in-memory dev key. "
                 "Set ARCHON_MASTER_KEY in production!"
             )
-            resolved_master = "archon-ephemeral-dev-only-key-change-me"
+            resolved_master = _secrets.token_urlsafe(32)
 
         self._current_key_version = 1
         self._master_keys: dict[int, str] = {1: resolved_master}
+        self._aes_keyring = EncryptionKeyring(resolved_master)
         self._fernets: dict[int, Fernet] = {
             1: Fernet(_derive_fernet_key(resolved_master, 1)),
         }
@@ -103,6 +107,9 @@ class CredentialVault:
         return self._current_key_version
 
     def _decrypt_record(self, encrypted_value: str, key_version: int) -> str:
+        if encrypted_value.startswith("gcm_v2:"):
+            env = json.loads(encrypted_value[len("gcm_v2:") :])
+            return self._aes_keyring.decrypt(env).decode("utf-8")
         fernet = self._fernets.get(key_version)
         if fernet is not None:
             return fernet.decrypt(encrypted_value.encode("utf-8")).decode("utf-8")
@@ -118,6 +125,7 @@ class CredentialVault:
         new_fernet = Fernet(_derive_fernet_key(new_master_key, new_version))
         self._master_keys[new_version] = new_master_key
         self._fernets[new_version] = new_fernet
+        self._aes_keyring.rotate(new_master_key)
         self._current_key_version = new_version
 
         reencrypted = 0
@@ -131,7 +139,9 @@ class CredentialVault:
                     plaintext = self._decrypt_record(
                         row["encrypted_value"], int(row["key_version"] or 1)
                     )
-                    new_cipher = new_fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+                    new_cipher = "gcm_v2:" + json.dumps(
+                        self._aes_keyring.encrypt(plaintext), sort_keys=True
+                    )
                     conn.execute(
                         "UPDATE vault_secrets SET encrypted_value = ?, key_version = ? WHERE secret_id = ?",
                         (new_cipher, new_version, row["secret_id"]),
@@ -153,8 +163,9 @@ class CredentialVault:
         if self._store is None:
             raise RuntimeError("Persistent ArchonStore required for vault writes.")
 
-        fernet = self._fernets[self._current_key_version]
-        encrypted = fernet.encrypt(raw_value.encode("utf-8")).decode("utf-8")
+        encrypted = "gcm_v2:" + json.dumps(
+            self._aes_keyring.encrypt(raw_value), sort_keys=True
+        )
         masked = _mask_secret(raw_value)
         secret_id = f"sec_{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()

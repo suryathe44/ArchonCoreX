@@ -476,10 +476,11 @@ def create_app(
     resolved_policy_path = Path(policy_path).resolve()
     default_policy_yaml = resolved_policy_path.read_text(encoding="utf-8")
 
+    is_prod = os.environ.get("ARCHON_ENV", "").strip().lower() == "production"
     auth_required = (
         require_auth
         if require_auth is not None
-        else os.environ.get("ARCHON_REQUIRE_AUTH", "false").lower() == "true"
+        else (is_prod or os.environ.get("ARCHON_REQUIRE_AUTH", "false").lower() == "true")
     )
     resolved_bootstrap = bootstrap_token or os.environ.get("ARCHON_BOOTSTRAP_TOKEN")
     ui_enabled = (
@@ -1889,12 +1890,20 @@ def create_app(
     @app.post("/v1/tokens/issue")
     async def issue_agent_token(request: Request, body: dict[str, Any]) -> JSONResponse:
         auth = _authenticate_and_audit(request, required_role="admin")
+        allowed_keys = {"agent_id", "role", "scopes", "abac_attrs", "ttl_seconds"}
+        if not isinstance(body, dict) or not set(body.keys()).issubset(allowed_keys):
+            raise HTTPException(status_code=400, detail="Invalid token issuance parameters.")
         agent_id = str(body.get("agent_id", "")).strip()
         role = str(body.get("role", "agent")).strip()
-        scopes = [str(s) for s in body.get("scopes", [])]
-        abac_attrs = dict(body.get("abac_attrs", {}))
-        ttl_seconds = int(body.get("ttl_seconds", 300))
+        raw_scopes = body.get("scopes", [])
+        raw_abac = body.get("abac_attrs", {})
+        raw_ttl = body.get("ttl_seconds", 300)
+        if not isinstance(raw_scopes, list) or not isinstance(raw_abac, dict) or isinstance(raw_ttl, bool):
+            raise HTTPException(status_code=400, detail="Invalid token issuance parameters.")
+        scopes = [str(s) for s in raw_scopes]
+        abac_attrs = dict(raw_abac)
         try:
+            ttl_seconds = int(raw_ttl)
             issued = auth_manager.issue_agent_token(
                 tenant_id=auth.tenant_id,
                 agent_id=agent_id,
@@ -1903,8 +1912,8 @@ def create_app(
                 abac_attrs=abac_attrs,
                 ttl_seconds=ttl_seconds,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid token issuance parameters.")
         audit_logger.log_attempt(
             tenant_id=auth.tenant_id,
             event_type="AGENT_TOKEN_ISSUED",

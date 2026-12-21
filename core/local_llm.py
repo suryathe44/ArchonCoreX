@@ -249,6 +249,7 @@ class LocalLlmAdapter:
         headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
         with httpx.Client(
             timeout=httpx.Timeout(min(config.timeout_seconds, 10.0)),
+            follow_redirects=False,
             transport=self._llm_transport,
         ) as client:
             resp = client.get(f"{config.base_url}/models", headers=headers)
@@ -309,6 +310,7 @@ class LocalLlmAdapter:
 
         with httpx.Client(
             timeout=httpx.Timeout(config.timeout_seconds),
+            follow_redirects=False,
             transport=self._llm_transport,
         ) as client:
             for _ in range(config.max_tool_iterations):
