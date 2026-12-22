@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 from urllib.parse import urlparse
 import uuid
@@ -334,6 +335,23 @@ class LocalLlmAdapter:
                 final_message = choice
 
                 tool_calls = choice.get("tool_calls") or []
+                if not tool_calls and isinstance(choice.get("content"), str) and "<tool_call>" in choice["content"]:
+                    parsed_calls: list[dict[str, Any]] = []
+                    for match in re.findall(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", choice["content"], flags=re.S):
+                        try:
+                            obj = json.loads(match)
+                            if isinstance(obj, dict) and "name" in obj:
+                                parsed_calls.append({
+                                    "id": f"call_{uuid.uuid4().hex[:8]}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": str(obj["name"]),
+                                        "arguments": obj.get("arguments", {}),
+                                    },
+                                })
+                        except json.JSONDecodeError:
+                            continue
+                    tool_calls = parsed_calls
                 if not tool_calls:
                     break
 

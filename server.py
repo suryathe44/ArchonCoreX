@@ -1242,6 +1242,9 @@ def create_app(
     async def dashboard() -> HTMLResponse:
         if not ui_enabled:
             raise HTTPException(status_code=404, detail="Dashboard is disabled.")
+        soc_index = BASE_DIR / "frontend" / "dist" / "index.html"
+        if soc_index.is_file():
+            return HTMLResponse(content=soc_index.read_text(encoding="utf-8"))
         return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.post("/v1/tool/execute")
