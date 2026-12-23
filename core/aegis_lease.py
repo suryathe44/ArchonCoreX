@@ -12,7 +12,7 @@ import json
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.session_manager import WorkflowSessionManager
 
@@ -57,13 +57,57 @@ def compute_jcs_args_sha256(arguments: dict[str, Any]) -> str:
         arguments,
         sort_keys=True,
         separators=(",", ":"),
+        ensure_ascii=False,
         allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _normalize_hmac_secret(hmac_secret: str | bytes) -> bytes:
+    if isinstance(hmac_secret, (bytes, bytearray)):
+        secret_bytes = bytes(hmac_secret)
+    elif isinstance(hmac_secret, str):
+        secret_bytes = hmac_secret.encode("utf-8")
+    else:
+        raise ValueError("hmac_secret must be str or bytes")
+    if len(secret_bytes) < 32:
+        raise ValueError("hmac_secret must be at least 32 bytes")
+    return secret_bytes
+
+
+def sign_receipt(
+    hmac_secret: str | bytes,
+    receipt: AegisExecutionReceipt | dict[str, Any],
+) -> str:
+    """Compute lowercase hex HMAC-SHA256 signature over canonical receipt fields."""
+    secret_bytes = _normalize_hmac_secret(hmac_secret)
+    if isinstance(receipt, AegisExecutionReceipt):
+        fields: dict[str, Any] = {
+            "lease_id": receipt.lease_id,
+            "args_sha256": receipt.args_sha256,
+            "outcome": receipt.outcome,
+            "timestamp": receipt.timestamp,
+            "attempt_id": receipt.attempt_id,
+            "request_digest": receipt.request_digest,
+        }
+    elif isinstance(receipt, dict):
+        fields = {
+            "lease_id": receipt.get("lease_id"),
+            "args_sha256": receipt.get("args_sha256"),
+            "outcome": receipt.get("outcome"),
+            "timestamp": receipt.get("timestamp"),
+            "attempt_id": receipt.get("attempt_id"),
+            "request_digest": receipt.get("request_digest"),
+        }
+    else:
+        raise ValueError("receipt must be AegisExecutionReceipt or dict")
+    return hmac.new(secret_bytes, canonical_json_bytes(fields), hashlib.sha256).hexdigest()
+
+
 class AegisDecisionEnvelope(BaseModel):
     """Decision envelope sent from ArchonCoreX to Aegis Action Firewall (POST /v1/leases/mint)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     tenant_id: str = Field(..., min_length=1)
     agent_id: str = Field(..., min_length=1)
@@ -184,11 +228,13 @@ def dispatch_with_receipt(
     executor: Any,
     attempt_id: str | None = None,
     timestamp: str | None = None,
+    hmac_secret: str | bytes | None = None,
 ) -> tuple[Any | None, AegisExecutionReceipt]:
     """Execute upstream tool call and bind attempt_id + pre-redaction request_digest on commit.
 
-    If the upstream transport drops or times out (TimeoutError / ConnectionError / OSError),
-    the receipt is recorded fail-safe as OUTCOME_UNKNOWN so callers never fabricate EXECUTED.
+    If the upstream transport drops or times out (TimeoutError / ConnectionError / OSError /
+    httpx.TimeoutException / httpx.TransportError), the receipt is recorded fail-safe as
+    OUTCOME_UNKNOWN so callers never fabricate EXECUTED.
     """
     att_id = attempt_id or f"att_{uuid.uuid4().hex[:12]}"
     req_digest = compute_request_digest(tool_name, raw_arguments)
@@ -199,7 +245,7 @@ def dispatch_with_receipt(
 
     try:
         result = executor()
-        return result, AegisExecutionReceipt(
+        receipt = AegisExecutionReceipt(
             lease_id=lease_id,
             args_sha256=args_sha,
             outcome="EXECUTED",
@@ -207,8 +253,19 @@ def dispatch_with_receipt(
             attempt_id=att_id,
             request_digest=req_digest,
         )
-    except (TimeoutError, ConnectionError, OSError):
-        return None, AegisExecutionReceipt(
+        if hmac_secret is not None:
+            receipt = receipt.model_copy(
+                update={"aegis_signature": sign_receipt(hmac_secret, receipt)}
+            )
+        return result, receipt
+    except (
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        httpx.TimeoutException,
+        httpx.TransportError,
+    ):
+        receipt = AegisExecutionReceipt(
             lease_id=lease_id,
             args_sha256=args_sha,
             outcome="OUTCOME_UNKNOWN",
@@ -216,6 +273,11 @@ def dispatch_with_receipt(
             attempt_id=att_id,
             request_digest=req_digest,
         )
+        if hmac_secret is not None:
+            receipt = receipt.model_copy(
+                update={"aegis_signature": sign_receipt(hmac_secret, receipt)}
+            )
+        return None, receipt
 
 
 class AegisLeaseClient:
@@ -262,7 +324,11 @@ class AegisLeaseClient:
         )
 
     def mint_lease(self, envelope: AegisDecisionEnvelope) -> dict[str, Any]:
-        """Request a single-use execution lease from Aegis POST /v1/leases/mint."""
+        """Request a single-use execution lease from mock/external adapter POST /v1/leases/mint.
+
+        Note: `aegis_firewall.mesh` verifies inline hops via signed `X-Aegis-Provenance` headers
+        rather than this HTTP endpoint, and neither path permits caller-supplied bypass flags.
+        """
         if envelope.taint_watermark == "TAINTED":
             raise PermissionError(
                 "Fail-closed: cannot mint Aegis execution lease for TAINTED session."
@@ -274,8 +340,8 @@ class AegisLeaseClient:
         with httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout_seconds,
-            follow_redirects=False,
             transport=self.transport,
+            follow_redirects=False,
         ) as client:
             resp = client.post("/v1/leases/mint", json=envelope.model_dump(), headers=headers)
             resp.raise_for_status()
@@ -318,31 +384,53 @@ class AegisLeaseClient:
         session_id: str,
         tool_name: str,
         receipt: AegisExecutionReceipt,
+        hmac_secret: str | bytes,
+        expected_request_digest: str | None = None,
         expected_args_sha256: str | None = None,
-        hmac_secret: bytes | None = None,
+        sent_envelope: ProvenanceHopEnvelope | AegisDecisionEnvelope | None = None,
+        taint_propagated: bool | None = None,
     ) -> dict[str, Any] | None:
-        """Verify receipt bindings (when provided) and attach to ArchonCoreX workflow_context."""
-        if expected_args_sha256 is not None and not hmac.compare_digest(
-            receipt.args_sha256, expected_args_sha256
-        ):
-            raise ValueError("Receipt args_sha256 mismatch against expected payload digest.")
-        if hmac_secret is not None:
-            if not receipt.aegis_signature:
-                raise PermissionError("Missing Aegis receipt signature.")
-            expected_sig = hmac.new(
-                bytes(hmac_secret),
-                canonical_json_bytes(
-                    {
-                        "lease_id": receipt.lease_id,
-                        "args_sha256": receipt.args_sha256,
-                        "outcome": receipt.outcome,
-                        "timestamp": receipt.timestamp,
-                    }
-                ),
-                hashlib.sha256,
-            ).hexdigest()
-            if not hmac.compare_digest(receipt.aegis_signature.lower(), expected_sig):
-                raise PermissionError("Invalid Aegis receipt signature.")
+        """Verify receipt HMAC + digest bindings fail-closed, then record in workflow_context.
+
+        Raises ValueError without mutating session state if signature or digest checks fail.
+        """
+        if not isinstance(receipt.aegis_signature, str) or not receipt.aegis_signature.strip():
+            raise ValueError("RECEIPT_INVALID_SIGNATURE")
+
+        expected_sig = sign_receipt(hmac_secret, receipt)
+        if not hmac.compare_digest(expected_sig, receipt.aegis_signature.strip().lower()):
+            raise ValueError("RECEIPT_INVALID_SIGNATURE")
+
+        req_digest_expected = expected_request_digest
+        args_sha_expected = expected_args_sha256
+        if isinstance(sent_envelope, ProvenanceHopEnvelope) and req_digest_expected is None:
+            req_digest_expected = sent_envelope.request_digest
+        if isinstance(sent_envelope, AegisDecisionEnvelope) and args_sha_expected is None:
+            args_sha_expected = sent_envelope.args_sha256
+
+        if req_digest_expected is not None:
+            if (
+                not isinstance(receipt.request_digest, str)
+                or not receipt.request_digest.strip()
+                or not hmac.compare_digest(
+                    receipt.request_digest.strip().lower(),
+                    req_digest_expected.strip().lower(),
+                )
+            ):
+                raise ValueError("RECEIPT_REQUEST_DIGEST_MISMATCH")
+
+        if args_sha_expected is not None:
+            if not hmac.compare_digest(
+                receipt.args_sha256.strip().lower(),
+                args_sha_expected.strip().lower(),
+            ):
+                raise ValueError("RECEIPT_ARGS_SHA256_MISMATCH")
+
+        effective_taint = (
+            receipt.outcome == "OUTCOME_UNKNOWN"
+            if taint_propagated is None
+            else bool(taint_propagated)
+        )
         summary: dict[str, Any] = {
             "aegis_lease_id": receipt.lease_id,
             "aegis_args_sha256": receipt.args_sha256,
@@ -358,6 +446,9 @@ class AegisLeaseClient:
             tool_name=tool_name,
             decision="ALLOW" if receipt.outcome == "EXECUTED" else "DENY",
             rule_id=f"aegis.lease.{receipt.outcome.lower()}",
-            taint_propagated=False,
+            taint_propagated=effective_taint,
+            provenance_source=(
+                f"aegis:{receipt.lease_id}:{receipt.outcome}" if effective_taint else None
+            ),
             sanitized_summary=summary,
         )
