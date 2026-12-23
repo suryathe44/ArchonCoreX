@@ -27,6 +27,7 @@ from core.auth import AuthContext, AuthManager
 from core.dashboard import DASHBOARD_HTML
 from core.decision_trace import DecisionCheckStep
 from core.dlp import DlpScanner
+from core.licensing import load_license_from_env, verify_demonix_api_key
 from core.local_llm import (
     LOCAL_TOOL_DEFINITIONS,
     LocalLlmAdapter,
@@ -557,6 +558,7 @@ def create_app(
             return engine
 
     default_engine = get_tenant_engine("default")
+    license_status = load_license_from_env()
 
     def _authenticate_and_audit(request: Request, *, required_role: str | None = None) -> AuthContext:
         try:
@@ -607,6 +609,19 @@ def create_app(
                 decision=dec,
             )
             return resp
+
+        if license_status.enforced and not license_status.valid:
+            return _done(
+                JSONResponse(
+                    status_code=402,
+                    content={
+                        "error": "LicenseRequired",
+                        "reason": license_status.reason,
+                        "license": license_status.to_dict(),
+                    },
+                ),
+                dec=Decision.DENY.value,
+            )
 
         if store.count_tenant_calls(auth.tenant_id) >= auth.monthly_quota:
             return _done(
@@ -1670,6 +1685,11 @@ def create_app(
             execution_status="OVERRIDDEN" if payload.grant else "REVOKED",
         )
         return JSONResponse(status_code=200, content={"session": state.to_dict()})
+
+    @app.get("/v1/license/status")
+    async def get_license_status(request: Request) -> JSONResponse:
+        _authenticate_and_audit(request)
+        return JSONResponse(status_code=200, content=license_status.to_dict())
 
     @app.get("/v1/sessions/{session_id}")
     async def get_session_state(request: Request, session_id: str) -> JSONResponse:
