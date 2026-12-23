@@ -7,8 +7,10 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from core.aegis_lease import (
+    AegisDecisionEnvelope,
     AegisExecutionReceipt,
     AegisLeaseClient,
     compute_jcs_args_sha256,
@@ -57,7 +59,7 @@ def test_aegis_poc_envelope_mint_and_receipt_attachment(tmp_path: Path) -> None:
     assert minted["lease_id"] == "lease-ed25519-001"
     assert captured[0]["args_sha256"] == env.args_sha256
 
-    # Tainted session without explicit policy_override fails closed locally before calling Aegis
+    # Tainted session always fails closed locally before calling Aegis
     tainted_env = client.build_envelope(
         tenant_id="default",
         agent_id="agent-1",
@@ -68,6 +70,20 @@ def test_aegis_poc_envelope_mint_and_receipt_attachment(tmp_path: Path) -> None:
     )
     with pytest.raises(PermissionError):
         client.mint_lease(tainted_env)
+
+    # Spoofed policy_override fields are rejected fail-closed (extra="forbid")
+    with pytest.raises(ValidationError):
+        AegisDecisionEnvelope.model_validate({**env.model_dump(), "policy_override": True})
+    with pytest.raises(TypeError):
+        client.build_envelope(
+            tenant_id="default",
+            agent_id="agent-1",
+            session_id="sess-aegis-1",
+            taint_status="TAINTED",
+            tool_name="http_post",
+            arguments={"a": 1, "b": 2},
+            policy_override=True,  # type: ignore[call-arg]
+        )
 
     # Attach Aegis execution receipt into ArchonCoreX workflow_context
     store = ArchonStore(tmp_path / "aegis_poc.db")

@@ -12,7 +12,7 @@ import json
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from core.session_manager import WorkflowSessionManager
 
@@ -107,6 +107,8 @@ def sign_receipt(
 class AegisDecisionEnvelope(BaseModel):
     """Decision envelope sent from ArchonCoreX to Aegis Action Firewall (POST /v1/leases/mint)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     tenant_id: str = Field(..., min_length=1)
     agent_id: str = Field(..., min_length=1)
     session_id: str = Field(..., min_length=1)
@@ -117,7 +119,6 @@ class AegisDecisionEnvelope(BaseModel):
     approval_id: str | None = None
     approval_consumed_at: str | None = None
     ttl_seconds: int = Field(default=15, ge=1, le=300)
-    policy_override: bool = False
 
 
 class AegisExecutionReceipt(BaseModel):
@@ -307,7 +308,6 @@ class AegisLeaseClient:
         approval_id: str | None = None,
         approval_consumed_at: str | None = None,
         ttl_seconds: int = 15,
-        policy_override: bool = False,
     ) -> AegisDecisionEnvelope:
         is_tainted = taint_status.upper() == "TAINTED"
         return AegisDecisionEnvelope(
@@ -321,19 +321,17 @@ class AegisLeaseClient:
             approval_id=approval_id,
             approval_consumed_at=approval_consumed_at,
             ttl_seconds=ttl_seconds,
-            policy_override=policy_override,
         )
 
     def mint_lease(self, envelope: AegisDecisionEnvelope) -> dict[str, Any]:
         """Request a single-use execution lease from mock/external adapter POST /v1/leases/mint.
 
         Note: `aegis_firewall.mesh` verifies inline hops via signed `X-Aegis-Provenance` headers
-        rather than this HTTP endpoint; `policy_override` defaults to False and never bypasses
-        cryptographic verification in `ProvenanceHopEnvelope`.
+        rather than this HTTP endpoint, and neither path permits caller-supplied bypass flags.
         """
-        if envelope.taint_watermark == "TAINTED" and not envelope.policy_override:
+        if envelope.taint_watermark == "TAINTED":
             raise PermissionError(
-                "Fail-closed: cannot mint Aegis execution lease for TAINTED session without explicit policy_override."
+                "Fail-closed: cannot mint Aegis execution lease for TAINTED session."
             )
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.bearer_token:
