@@ -560,10 +560,57 @@ def create_app(
     default_engine = get_tenant_engine("default")
     license_status = load_license_from_env()
 
+    def _extract_raw_api_key(request: Request) -> str:
+        x_key = (request.headers.get("x-api-key") or "").strip()
+        if x_key:
+            return x_key
+        auth_hdr = (request.headers.get("authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        return ""
+
     def _authenticate_and_audit(request: Request, *, required_role: str | None = None) -> AuthContext:
         try:
             return auth_manager.authenticate(request, required_role=required_role)
         except HTTPException as exc:
+            raw_key = _extract_raw_api_key(request)
+            if raw_key and os.environ.get("DEMONIX_VERIFY_URL", "").strip():
+                try:
+                    consume = request.url.path in {"/v1/tool/execute", "/v1/mcp/tools/call"}
+                    dmx = verify_demonix_api_key(
+                        raw_key,
+                        endpoint=request.url.path,
+                        consume=consume,
+                        transport=http_transport,
+                    )
+                    if dmx.get("configured") and dmx.get("valid"):
+                        dmx_role = str(dmx.get("role") or "agent")
+                        if required_role and dmx_role != required_role and dmx_role != "admin":
+                            raise HTTPException(status_code=403, detail=f"Role '{required_role}' required.")
+                        t_id = str(dmx.get("tenant_id") or "default")
+                        plan_slug = str(dmx.get("plan") or "pro")
+                        quota = int(dmx.get("monthly_quota") or _PLAN_QUOTAS.get(plan_slug, 50_000))
+                        store.ensure_tenant(
+                            t_id,
+                            f"DemoniX {t_id}",
+                            plan=plan_slug,
+                            monthly_quota=quota,
+                            default_policy_yaml=default_policy_yaml,
+                        )
+                        return AuthContext(
+                            tenant_id=t_id,
+                            role=dmx_role,
+                            key_id=str(dmx.get("key_id") or "dmx_key"),
+                            key_name=str(dmx.get("plan_name") or "DemoniX Key"),
+                            plan=plan_slug,
+                            monthly_quota=quota,
+                            auth_method="demonix_saas",
+                        )
+                except HTTPException:
+                    raise
+                except Exception as verify_exc:
+                    _logger.warning("DemoniX key verification error: %s", verify_exc)
+
             audit_logger.log_attempt(
                 tenant_id="default",
                 event_type="AUTH_FAILURE",

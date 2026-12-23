@@ -106,3 +106,46 @@ def test_license_status_endpoint_and_enforcement(tmp_path: Path, monkeypatch) ->
     )
     assert exec_resp.status_code == 402
     assert exec_resp.json()["error"] == "LicenseRequired"
+
+
+def test_demonix_saas_api_key_authentication(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("apiKey") == "arch_agt_valid_demonix":
+            return httpx.Response(
+                200,
+                json={
+                    "valid": True,
+                    "status": 200,
+                    "tenant_id": "tenant_usr_demo",
+                    "key_id": "key_demo_1",
+                    "role": "agent",
+                    "plan": "developer",
+                    "plan_name": "Developer",
+                    "monthly_quota": 50000,
+                },
+            )
+        return httpx.Response(401, json={"valid": False, "status": 401, "reason": "Invalid API key"})
+
+    monkeypatch.setenv("DEMONIX_VERIFY_URL", "https://demonix.site/api/integration/archon/verify-key")
+    monkeypatch.setenv("ARCHON_INTEGRATION_SECRET", "test-secret")
+
+    app = create_app(
+        db_path=str(tmp_path / "dmx.db"),
+        require_auth=True,
+        master_key="test-master-key-32-chars-minimum",
+        dashboard_enabled=False,
+        http_transport=httpx.MockTransport(handler),
+    )
+    client = TestClient(app)
+
+    bad = client.get("/v1/license/status", headers={"X-API-Key": "arch_agt_bad"})
+    assert bad.status_code == 401
+
+    ok = client.get("/v1/license/status", headers={"X-API-Key": "arch_agt_valid_demonix"})
+    assert ok.status_code == 200
+
+    forbidden = client.get("/v1/keys", headers={"X-API-Key": "arch_agt_valid_demonix"})
+    assert forbidden.status_code == 403
