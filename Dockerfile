@@ -16,6 +16,7 @@ COPY policies ./policies
 COPY core ./core
 COPY sdk ./sdk
 COPY sandbox_workspace ./sandbox_workspace
+COPY frontend/dist ./frontend/dist
 COPY server.py .
 
 RUN mkdir -p /app/data && chown -R archon:archon /app
