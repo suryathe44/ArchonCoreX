@@ -444,6 +444,7 @@ class ArchonStore:
         policy_yaml: str,
         *,
         updated_by: str = "admin",
+        policy_version_override: int | None = None,
     ) -> int:
         now = utc_now_iso()
         with self._lock, self.connect() as conn:
@@ -451,7 +452,13 @@ class ArchonStore:
                 "SELECT policy_version FROM tenant_policies WHERE tenant_id = ?",
                 (tenant_id,),
             ).fetchone()
-            next_version = (int(row["policy_version"]) + 1) if row else 1
+            current_version = int(row["policy_version"]) if row else 0
+            if policy_version_override is not None:
+                if int(policy_version_override) <= current_version:
+                    raise ValueError("policy_version_override must be > current version.")
+                next_version = int(policy_version_override)
+            else:
+                next_version = current_version + 1
             conn.execute(
                 """
                 INSERT INTO tenant_policies (tenant_id, policy_yaml, policy_version, updated_at)

@@ -36,6 +36,7 @@ from core.local_llm import (
 )
 from core.mcp import MCP_TOOL_REGISTRY, validate_mcp_tool_output
 from core.monitoring import AgentMonitor, MetricsCollector
+from core.policy_signing import verify_signed_policy_update
 from core.session_manager import WorkflowSessionManager
 from core.policy_engine import (
     Decision,
@@ -103,9 +104,11 @@ class ApprovalDecisionRequest(BaseModel):
 
 
 class PolicyUpdateRequest(BaseModel):
-    """Tenant YAML policy update payload."""
+    """Tenant YAML policy update payload (supports offline Ed25519 signature)."""
 
     policy_yaml: str = Field(..., min_length=1)
+    policy_version: int | None = Field(default=None, ge=1)
+    policy_signature: str | None = Field(default=None)
 
 
 class PolicySimulateRequest(BaseModel):
@@ -472,6 +475,8 @@ def create_app(
     http_transport: httpx.BaseTransport | None = None,
     llm_transport: httpx.BaseTransport | None = None,
     session_ttl_seconds: int | None = None,
+    policy_public_key: str | None = None,
+    require_signed_policy: bool | None = None,
 ) -> FastAPI:
     """Create and configure a hardened multi-tenant FastAPI ArchonCoreX V2 instance."""
     resolved_policy_path = Path(policy_path).resolve()
@@ -482,6 +487,16 @@ def create_app(
         require_auth
         if require_auth is not None
         else (is_prod or os.environ.get("ARCHON_REQUIRE_AUTH", "false").lower() == "true")
+    )
+    resolved_policy_pubkey = policy_public_key or os.environ.get("ARCHON_POLICY_PUBLIC_KEY")
+    signed_policy_required = (
+        require_signed_policy
+        if require_signed_policy is not None
+        else (
+            bool(resolved_policy_pubkey)
+            or os.environ.get("ARCHON_REQUIRE_SIGNED_POLICY", "").strip().lower()
+            in {"1", "true", "yes"}
+        )
     )
     resolved_bootstrap = bootstrap_token or os.environ.get("ARCHON_BOOTSTRAP_TOKEN")
     ui_enabled = (
@@ -1560,10 +1575,44 @@ def create_app(
     @app.put("/v1/policy")
     async def update_policy(request: Request, body: PolicyUpdateRequest) -> JSONResponse:
         auth = _authenticate_and_audit(request, required_role="admin")
+        engine = get_tenant_engine(auth.tenant_id)
+        if signed_policy_required or body.policy_signature is not None:
+            ok, reason = verify_signed_policy_update(
+                public_key=resolved_policy_pubkey,
+                tenant_id=auth.tenant_id,
+                policy_version=body.policy_version,
+                current_version=int(engine.policy.policy_version),
+                policy_yaml=body.policy_yaml,
+                policy_signature=body.policy_signature,
+            )
+            if not ok:
+                audit_logger.log_attempt(
+                    tenant_id=auth.tenant_id,
+                    event_type="POLICY_UPDATE_REJECTED",
+                    session_id="admin",
+                    agent_id=auth.key_id,
+                    tool_name="policy",
+                    sanitized_args={"requested_version": body.policy_version},
+                    taint_status="N/A",
+                    decision=Decision.DENY.value,
+                    reason=reason,
+                    execution_status="SIGNATURE_REJECTED",
+                    policy_version=str(engine.policy.policy_version),
+                )
+                raise HTTPException(status_code=403, detail=reason)
+
         try:
-            engine = get_tenant_engine(auth.tenant_id)
+            PolicyEngine(
+                policy_yaml=body.policy_yaml,
+                project_root=BASE_DIR,
+                base_dir_override=base_dir_override,
+                policy_version_override=body.policy_version or (int(engine.policy.policy_version) + 1),
+            )
             next_version = store.save_tenant_policy_yaml(
-                auth.tenant_id, body.policy_yaml, updated_by=auth.key_id
+                auth.tenant_id,
+                body.policy_yaml,
+                updated_by=auth.key_id,
+                policy_version_override=body.policy_version if (signed_policy_required or body.policy_signature is not None) else None,
             )
             parsed = engine.reload_from_yaml(body.policy_yaml, policy_version=next_version)
         except Exception as exc:
